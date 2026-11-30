@@ -296,9 +296,9 @@ class StorageManager:
                 KEY idx_anexo_atividade (atividade_id, viagem_id),
                 CONSTRAINT fk_anexo_viagem FOREIGN KEY (viagem_id) REFERENCES viagem(id)
                     ON DELETE CASCADE ON UPDATE CASCADE,
-                CONSTRAINT fk_anexo_gasto FOREIGN KEY (gasto_id, viagem_id) REFERENCES gasto(id, viagem_id)
+                CONSTRAINT fk_anexo_gasto FOREIGN KEY (gasto_id) REFERENCES gasto(id)
                     ON DELETE CASCADE ON UPDATE CASCADE,
-                CONSTRAINT fk_anexo_atividade FOREIGN KEY (atividade_id, viagem_id) REFERENCES atividade(id, viagem_id)
+                CONSTRAINT fk_anexo_atividade FOREIGN KEY (atividade_id) REFERENCES atividade(id)
                     ON DELETE CASCADE ON UPDATE CASCADE
             ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
             """
@@ -325,13 +325,13 @@ class StorageManager:
                 (constraint,),
             )
             foreign_key_columns = [row[0] for row in cursor.fetchall()]
-            if foreign_key_columns == [column]:
+            if foreign_key_columns and foreign_key_columns != [column]:
                 cursor.execute(f"ALTER TABLE anexo DROP FOREIGN KEY {constraint}")
                 foreign_key_columns = []
             if not foreign_key_columns:
                 cursor.execute(
                     f"ALTER TABLE anexo ADD CONSTRAINT {constraint} "
-                    f"FOREIGN KEY ({column}, viagem_id) REFERENCES {referenced_table}(id, viagem_id) "
+                    f"FOREIGN KEY ({column}) REFERENCES {referenced_table}(id) "
                     "ON DELETE CASCADE ON UPDATE CASCADE"
                 )
         cursor.execute("SHOW COLUMNS FROM anexo LIKE 'is_capa'")
@@ -779,6 +779,10 @@ class StorageManager:
                 )
 
     def _sync_attachments(self, cursor, viagem_id, attachments):
+        cursor.execute("SELECT id FROM gasto WHERE viagem_id = %s", (viagem_id,))
+        expense_ids = {row[0] for row in cursor.fetchall()}
+        cursor.execute("SELECT id FROM atividade WHERE viagem_id = %s", (viagem_id,))
+        activity_ids = {row[0] for row in cursor.fetchall()}
         cursor.execute("SELECT id FROM anexo WHERE viagem_id = %s", (viagem_id,))
         existing_ids = {row[0] for row in cursor.fetchall()}
         retained_ids = set()
@@ -792,6 +796,14 @@ class StorageManager:
             "is_capa",
         )
         for attachment in attachments:
+            expense_id = attachment.get("gasto_id")
+            activity_id = attachment.get("atividade_id")
+            if expense_id is not None and activity_id is not None:
+                raise ValueError("Um anexo não pode pertencer a um gasto e a uma atividade ao mesmo tempo.")
+            if expense_id is not None and expense_id not in expense_ids:
+                raise ValueError("O gasto do anexo não pertence a esta viagem.")
+            if activity_id is not None and activity_id not in activity_ids:
+                raise ValueError("A atividade do anexo não pertence a esta viagem.")
             values = tuple(attachment.get(column) for column in columns)
             attachment_id = attachment.get("id")
             if attachment_id in existing_ids:

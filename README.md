@@ -74,18 +74,18 @@ Execute todos os testes com:
 .\.venv\Scripts\python.exe -m unittest -v
 ```
 
-## Publicação no Render com Aiven e Cloudinary
+## Publicação no Render com TiDB Cloud e Cloudinary
 
-O arquivo [render.yaml](render.yaml) configura um serviço web Render com Gunicorn, health check, MySQL obrigatório, login compartilhado, cookies HTTPS e Cloudinary para anexos e capas. Ao conectar o repositório como Blueprint, configure no painel os valores secretos solicitados:
+O arquivo [render.yaml](render.yaml) configura um serviço web Render com Gunicorn, health check, TiDB Cloud Starter compatível com MySQL, login compartilhado, cookies HTTPS e Cloudinary para anexos e capas. Ao conectar o repositório como Blueprint, configure no painel os valores secretos solicitados:
 
-- `DB_PASSWORD`: senha do usuário MySQL do Aiven.
+- `DB_PASSWORD`: senha gerada para a instância TiDB.
 - `APP_LOGIN_USERNAME` e `APP_LOGIN_PASSWORD`: credenciais compartilhadas para acessar o site.
 - `CLOUDINARY_API_KEY` e `CLOUDINARY_API_SECRET`: credenciais da conta Cloudinary.
 - `APP_SECRET_KEY` é gerada pelo Blueprint; mantenha-a estável entre deploys.
 
-O nome da nuvem Cloudinary e o host/porta/usuário/banco Aiven estão pré-preenchidos no Blueprint com os dados já fornecidos. O serviço exige `DB_SSL_REQUIRED=true`. Sem `DB_SSL_CA`, o MySQL Connector negocia TLS criptografado, mas não valida a identidade do servidor; para validação completa, adicione o certificado CA do Aiven como arquivo secreto no Render e configure `DB_SSL_CA` com o caminho desse arquivo. Nunca coloque senha, API secret ou chave privada no Git ou neste arquivo. Use uma senha forte e exclusiva para o login compartilhado.
+O host, a porta, o usuário e o banco TiDB (`controle_viagem`) estão pré-preenchidos no Blueprint. O serviço exige `DB_SSL_REQUIRED=true`. Para validar a identidade do servidor, adicione o certificado CA do TiDB como arquivo secreto no Render e configure `DB_SSL_CA` com o caminho informado pelo Render. Nunca coloque senha, API secret ou chave privada no Git ou neste arquivo. Use uma senha forte e exclusiva para o login compartilhado.
 
-O app falha ao iniciar se o MySQL ou Cloudinary obrigatórios não estiverem configurados, em vez de gravar dados no disco efêmero do Render. Os arquivos sobem para o Cloudinary; os metadados ficam no Aiven. Os arquivos usam URLs aleatórias e não são exibidos diretamente na interface, mas o Cloudinary os entrega como recursos não autenticados para quem obtiver a URL; não compartilhe esses links. Os backups diários locais são desativados no Render porque o disco do serviço não é persistente. Exporte regularmente um ZIP pelo próprio app e guarde-o fora do Render; os backups do banco também devem permanecer habilitados no Aiven.
+O app falha ao iniciar se o MySQL ou Cloudinary obrigatórios não estiverem configurados, em vez de gravar dados no disco efêmero do Render. Os arquivos sobem para o Cloudinary; os metadados ficam no TiDB. Os arquivos usam URLs aleatórias e não são exibidos diretamente na interface, mas o Cloudinary os entrega como recursos não autenticados para quem obtiver a URL; não compartilhe esses links. Os backups diários locais são desativados no Render porque o disco do serviço não é persistente. Exporte regularmente um ZIP pelo próprio app e guarde-o fora do Render; mantenha também os backups disponíveis no TiDB.
 
 Para migrar as viagens e anexos locais, antes de publicar exporte cada viagem pelo aplicativo local como ZIP. Depois que o site hospedado estiver configurado, entre com o login compartilhado, abra **Restaurar backup**, envie o ZIP e confirme a restauração. O app cria cópias das viagens e envia seus anexos ao Cloudinary. Não use somente o JSON se precisar preservar comprovantes e capas.
 

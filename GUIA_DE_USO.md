@@ -29,7 +29,7 @@ Este guia explica, passo a passo, como usar o Rota para controlar viagens: do pr
 3. O login fica salvo por **90 dias** no aparelho. Se o navegador limpar os dados do site, será preciso entrar de novo.
 4. Para sair, use o botão de sair no menu.
 
-> No plano gratuito do Render, o site "dorme" depois de um tempo sem uso. O primeiro acesso pode demorar alguns segundos. O banco gratuito do Aiven também pode ser desligado por inatividade; se aparecer erro, tente de novo depois de alguns instantes.
+> No plano gratuito do Render, o site "dorme" depois de um tempo sem uso. O primeiro acesso pode demorar alguns segundos. O banco TiDB Cloud Starter pode limitar novas operações quando a cota mensal gratuita se esgota; confira o uso no painel do TiDB se aparecer erro.
 
 ## 2. Instalar no celular
 

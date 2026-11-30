@@ -9,15 +9,15 @@ services:
       - key: REQUIRE_MYSQL
         value: "true"
       - key: DB_HOST
-        value: rota-viagem-db-victor-da94.l.aivencloud.com
+        value: gateway01.sa-east-1.prod.aws.tidbcloud.com
       - key: DB_PORT
-        value: "25114"
+        value: "4000"
       - key: DB_USER
-        value: avnadmin
+        value: "4Vs6vWpVEmKXkit.root"
       - key: DB_PASSWORD
         sync: false
       - key: DB_NAME
-        value: defaultdb
+        value: controle_viagem
       - key: DB_SSL_REQUIRED
         value: "true"
       - key: REQUIRE_LOGIN

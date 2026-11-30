@@ -209,6 +209,22 @@ class BackupServiceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "finalizada"):
             validate_backup_document(make_trip_export(trip))
 
+    def test_backup_aceita_marcacao_de_capa_como_inteiro_mysql(self):
+        for value, expected in ((0, False), (1, True)):
+            with self.subTest(value=value):
+                trip = self.sample_trip()
+                trip["anexos"] = [{
+                    "nome_original": "capa.jpg",
+                    "mime_type": "image/jpeg",
+                    "tamanho_bytes": 1,
+                    "archive_path": "attachments/0/0.jpg",
+                    "is_capa": value,
+                }]
+
+                restored = validate_backup_document(make_trip_export(trip))[0]
+
+                self.assertIs(restored["anexos"][0]["is_capa"], expected)
+
     def test_mysql_sincroniza_estado_da_categoria(self):
         cursor = Mock()
         cursor.fetchall.return_value = [(7, "Hotel")]
@@ -224,6 +240,17 @@ class BackupServiceTests(unittest.TestCase):
             "INSERT INTO planejamento_categoria (viagem_id, categoria, valor_previsto, finalizada) VALUES (%s, %s, %s, %s)",
             (1, "Passeios", 50.0, False),
         )
+
+    def test_mysql_rejeita_anexo_ligado_a_gasto_de_outra_viagem(self):
+        cursor = Mock()
+        cursor.fetchall.side_effect = [[(7,)], [(8,)], []]
+
+        with self.assertRaisesRegex(ValueError, "não pertence a esta viagem"):
+            db_service.storage_manager._sync_attachments(
+                cursor,
+                1,
+                [{"gasto_id": 9, "atividade_id": None}],
+            )
 
     def test_edicao_cli_preserva_estado_da_categoria(self):
         trip = {"planejamento": [{"categoria": "Hotel", "valor_previsto": 100, "finalizada": True}]}

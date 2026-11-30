@@ -319,6 +319,8 @@ def _normalize_trip(trip):
         if expense_ref is not None and activity_ref is not None:
             raise ValueError("Um anexo não pode pertencer a um gasto e a uma atividade ao mesmo tempo.")
         is_cover = item.get("is_capa", False)
+        if isinstance(is_cover, int) and not isinstance(is_cover, bool) and is_cover in (0, 1):
+            is_cover = bool(is_cover)
         if not isinstance(is_cover, bool):
             raise ValueError("A marcação de imagem de capa é inválida.")
         if is_cover and mime_type not in {"image/jpeg", "image/png"}:
