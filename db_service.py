@@ -299,17 +299,11 @@ class StorageManager:
             ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
             """
         )
-        cursor.execute("SHOW COLUMNS FROM anexo LIKE 'nome_armazenado'")
-        stored_name_column = cursor.fetchone()
-        if stored_name_column and stored_name_column[1].lower() != "varchar(768)":
-            cursor.execute("ALTER TABLE anexo MODIFY COLUMN nome_armazenado VARCHAR(768) NOT NULL")
-        for constraint, column, index in (
-            ("fk_anexo_gasto", "gasto_id", "idx_anexo_gasto"),
-            ("fk_anexo_atividade", "atividade_id", "idx_anexo_atividade"),
-        ):
-            cursor.execute("SHOW INDEX FROM anexo WHERE Key_name = %s", (index,))
-            if not cursor.fetchall():
-                cursor.execute(f"ALTER TABLE anexo ADD KEY {index} ({column}, viagem_id)")
+        attachment_foreign_keys = (
+            ("fk_anexo_gasto", "gasto_id"),
+            ("fk_anexo_atividade", "atividade_id"),
+        )
+        for constraint, _ in attachment_foreign_keys:
             cursor.execute(
                 """
                 SELECT COLUMN_NAME
@@ -320,9 +314,19 @@ class StorageManager:
                 """,
                 (constraint,),
             )
-            foreign_key_columns = [row[0] for row in cursor.fetchall()]
-            if foreign_key_columns:
+            if cursor.fetchall():
                 cursor.execute(f"ALTER TABLE anexo DROP FOREIGN KEY {constraint}")
+        cursor.execute("SHOW COLUMNS FROM anexo LIKE 'nome_armazenado'")
+        stored_name_column = cursor.fetchone()
+        if stored_name_column and stored_name_column[1].lower() != "varchar(768)":
+            cursor.execute("ALTER TABLE anexo MODIFY COLUMN nome_armazenado VARCHAR(768) NOT NULL")
+        for _, column, index in (
+            ("fk_anexo_gasto", "gasto_id", "idx_anexo_gasto"),
+            ("fk_anexo_atividade", "atividade_id", "idx_anexo_atividade"),
+        ):
+            cursor.execute("SHOW INDEX FROM anexo WHERE Key_name = %s", (index,))
+            if not cursor.fetchall():
+                cursor.execute(f"ALTER TABLE anexo ADD KEY {index} ({column}, viagem_id)")
         cursor.execute("SHOW COLUMNS FROM anexo LIKE 'is_capa'")
         if cursor.fetchone() is None:
             cursor.execute("ALTER TABLE anexo ADD COLUMN is_capa BOOLEAN NOT NULL DEFAULT FALSE AFTER tamanho_bytes")

@@ -270,6 +270,42 @@ class BackupServiceTests(unittest.TestCase):
         self.assertFalse(any("ADD CONSTRAINT fk_anexo_gasto" in sql for sql in executed_sql))
         self.assertFalse(any("ADD CONSTRAINT fk_anexo_atividade" in sql for sql in executed_sql))
 
+    def test_mysql_remove_fks_legadas_antes_de_alterar_anexo(self):
+        manager = db_service.StorageManager.__new__(db_service.StorageManager)
+        manager._local = db_service.threading.local()
+        manager.conn = Mock()
+        cursor = manager.conn.cursor.return_value
+
+        def fetched_rows():
+            query, *params = cursor.execute.call_args.args
+            if "information_schema.KEY_COLUMN_USAGE" in query:
+                return [(params[0][0],)]
+            return []
+
+        def fetched_row():
+            query = cursor.execute.call_args.args[0]
+            if query == "SHOW COLUMNS FROM anexo LIKE 'nome_armazenado'":
+                return ("nome_armazenado", "varchar(80)")
+            if query == "SHOW COLUMNS FROM anexo LIKE 'is_capa'":
+                return ("is_capa", "tinyint(1)")
+            return None
+
+        cursor.fetchall.side_effect = fetched_rows
+        cursor.fetchone.side_effect = fetched_row
+
+        manager._create_tables()
+
+        executed_sql = [
+            call.args[0]
+            for call in cursor.execute.call_args_list
+            if call.args and isinstance(call.args[0], str)
+        ]
+        drop_index = executed_sql.index("ALTER TABLE anexo DROP FOREIGN KEY fk_anexo_gasto")
+        alter_index = executed_sql.index(
+            "ALTER TABLE anexo MODIFY COLUMN nome_armazenado VARCHAR(768) NOT NULL"
+        )
+        self.assertLess(drop_index, alter_index)
+
     def test_edicao_cli_preserva_estado_da_categoria(self):
         trip = {"planejamento": [{"categoria": "Hotel", "valor_previsto": 100, "finalizada": True}]}
         with patch.object(main, "selecionar_viagem", return_value=trip), \
