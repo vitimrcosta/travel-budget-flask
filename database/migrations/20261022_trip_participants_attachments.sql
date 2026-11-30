@@ -27,11 +27,7 @@ CREATE TABLE pagamento_gasto (
     PRIMARY KEY (id),
     KEY idx_pagamento_gasto (gasto_id, viagem_id),
     KEY idx_pagamento_participante (participante_id, viagem_id),
-    CONSTRAINT chk_pagamento_gasto_valor CHECK (valor_brl > 0),
-    CONSTRAINT fk_pagamento_gasto FOREIGN KEY (gasto_id, viagem_id) REFERENCES gasto(id, viagem_id)
-        ON DELETE CASCADE ON UPDATE CASCADE,
-    CONSTRAINT fk_pagamento_participante FOREIGN KEY (participante_id, viagem_id) REFERENCES participante(id, viagem_id)
-        ON DELETE RESTRICT ON UPDATE CASCADE
+    CONSTRAINT chk_pagamento_gasto_valor CHECK (valor_brl > 0)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE anexo (
@@ -51,9 +47,5 @@ CREATE TABLE anexo (
     KEY idx_anexo_gasto (gasto_id, viagem_id),
     KEY idx_anexo_atividade (atividade_id, viagem_id),
     CONSTRAINT fk_anexo_viagem FOREIGN KEY (viagem_id) REFERENCES viagem(id)
-        ON DELETE CASCADE ON UPDATE CASCADE,
-    CONSTRAINT fk_anexo_gasto FOREIGN KEY (gasto_id, viagem_id) REFERENCES gasto(id, viagem_id)
-        ON DELETE CASCADE ON UPDATE CASCADE,
-    CONSTRAINT fk_anexo_atividade FOREIGN KEY (atividade_id, viagem_id) REFERENCES atividade(id, viagem_id)
         ON DELETE CASCADE ON UPDATE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
