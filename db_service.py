@@ -3,6 +3,7 @@ import os
 import threading
 import time
 from copy import deepcopy
+from copy import deepcopy
 from datetime import datetime
 from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
@@ -29,6 +30,10 @@ class StorageManager:
         self.mysql_error = None
         self.backup_error = None
         self._backup_suspended = False
+        self._cache_lock = threading.Lock()
+        self._trip_cache = {}
+        self._summary_cache = None
+        self._summary_cache_expires = 0
         self.conn = None
         self.mysql_enabled = False
 
@@ -56,6 +61,27 @@ class StorageManager:
                     f"banco={DB_CONFIG['database']} ssl={'sim' if not DB_CONFIG.get('ssl_disabled', True) else 'nao'}"
                 ) from exc
         self._ensure_daily_backup()
+
+    def _invalidate_cache(self, viagem_id=None):
+        with self._cache_lock:
+            if viagem_id is None:
+                self._trip_cache.clear()
+            else:
+                self._trip_cache.pop(viagem_id, None)
+            self._summary_cache = None
+            self._summary_cache_expires = 0
+
+    def _get_cached_trip(self, viagem_id):
+        now = time.monotonic()
+        with self._cache_lock:
+            entry = self._trip_cache.get(viagem_id)
+            if entry and entry[0] > now:
+                return deepcopy(entry[1])
+        return None
+
+    def _set_cached_trip(self, viagem_id, trip):
+        with self._cache_lock:
+            self._trip_cache[viagem_id] = (time.monotonic() + 15, deepcopy(trip))
 
     def ensure_connection(self):
         """Mantém uma conexão viva sem testar o banco em toda requisição."""
@@ -514,6 +540,11 @@ class StorageManager:
                 for viagem in self._json_viagens()
             ]
 
+        now = time.monotonic()
+        with self._cache_lock:
+            if self._summary_cache is not None and self._summary_cache_expires > now:
+                return deepcopy(self._summary_cache)
+
         cursor = self.conn.cursor(dictionary=True)
         cursor.execute(
             """
@@ -524,7 +555,7 @@ class StorageManager:
         )
         rows = cursor.fetchall()
         cursor.close()
-        return [
+        result = [
             {
                 "id": row["id"],
                 "destino": row["destino"],
@@ -534,6 +565,10 @@ class StorageManager:
             }
             for row in rows
         ]
+        with self._cache_lock:
+            self._summary_cache = deepcopy(result)
+            self._summary_cache_expires = time.monotonic() + 15
+        return result
 
     def get_viagem(self, viagem_id=None):
         if not self.mysql_enabled or not self.conn:
@@ -541,6 +576,11 @@ class StorageManager:
             if viagem_id is not None:
                 return next((v for v in viagens if v.get("id") == viagem_id), None)
             return viagens[-1] if viagens else None
+
+        if viagem_id is not None:
+            cached = self._get_cached_trip(viagem_id)
+            if cached is not None:
+                return cached
 
         cursor = self.conn.cursor(dictionary=True)
         if viagem_id is None:
@@ -617,7 +657,7 @@ class StorageManager:
 
         cursor.close()
 
-        return {
+        result = {
             "id": viagem_id,
             "destino": viagem["destino"],
             "bandeira": normalize_country_code(viagem.get("bandeira"), strict=False),
@@ -685,6 +725,8 @@ class StorageManager:
             ],
             "anexos": [dict(anexo) for anexo in anexos],
         }
+        self._set_cached_trip(viagem_id, result)
+        return result
 
     def _convert_to_brl(self, valor_original, cotacao):
         converted = Decimal(str(valor_original)) * Decimal(str(cotacao))
@@ -716,6 +758,7 @@ class StorageManager:
             dados["viagens"] = viagens
             self._write_json(dados)
             self._ensure_daily_backup()
+            self._invalidate_cache(viagem.get("id"))
             return
 
         self._ensure_daily_backup()
@@ -765,6 +808,7 @@ class StorageManager:
 
         cursor.close()
         viagem["id"] = viagem_id
+        self._invalidate_cache(viagem_id)
         self._ensure_daily_backup()
 
     def _sync_people(self, cursor, viagem_id, people):
@@ -925,6 +969,7 @@ class StorageManager:
 
         if create_backup:
             self._ensure_daily_backup()
+        self._invalidate_cache()
         return restored
 
     def _sync_items(self, cursor, table, viagem_id, items):
@@ -1069,6 +1114,7 @@ class StorageManager:
             cursor.close()
         for stored_name in attachment_names:
             attachment_service.delete_attachment(stored_name)
+        self._invalidate_cache(viagem_id)
         self._ensure_daily_backup()
         self._ensure_daily_backup()
 

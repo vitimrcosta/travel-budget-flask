@@ -142,6 +142,10 @@ class BackupServiceTests(unittest.TestCase):
         manager._local = db_service.threading.local()
         manager.mysql_enabled = True
         manager.conn = Mock()
+        manager._cache_lock = db_service.threading.Lock()
+        manager._trip_cache = {}
+        manager._summary_cache = None
+        manager._summary_cache_expires = 0
         cursor = manager.conn.cursor.return_value
         cursor.fetchall.return_value = [{
             "id": 7,
