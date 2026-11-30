@@ -111,15 +111,7 @@ CREATE TABLE IF NOT EXISTS pagamento_gasto (
     PRIMARY KEY (id),
     KEY idx_pagamento_gasto (gasto_id, viagem_id),
     KEY idx_pagamento_participante (participante_id, viagem_id),
-    CONSTRAINT chk_pagamento_gasto_valor CHECK (valor_brl > 0),
-    CONSTRAINT fk_pagamento_gasto
-        FOREIGN KEY (gasto_id) REFERENCES gasto(id)
-        ON DELETE CASCADE
-        ON UPDATE CASCADE,
-    CONSTRAINT fk_pagamento_participante
-        FOREIGN KEY (participante_id) REFERENCES participante(id)
-        ON DELETE RESTRICT
-        ON UPDATE CASCADE
+    CONSTRAINT chk_pagamento_gasto_valor CHECK (valor_brl > 0)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE IF NOT EXISTS anexo (

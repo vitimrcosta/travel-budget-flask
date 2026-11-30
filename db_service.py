@@ -256,6 +256,8 @@ class StorageManager:
             ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
             """
         )
+        for constraint in ("fk_pagamento_gasto", "fk_pagamento_participante"):
+            self._drop_foreign_key_if_exists(cursor, "pagamento_gasto", constraint)
         cursor.execute(
             """
             CREATE TABLE IF NOT EXISTS pagamento_gasto (
@@ -268,19 +270,9 @@ class StorageManager:
                 PRIMARY KEY (id),
                 KEY idx_pagamento_gasto (gasto_id, viagem_id),
                 KEY idx_pagamento_participante (participante_id, viagem_id),
-                CONSTRAINT chk_pagamento_gasto_valor CHECK (valor_brl > 0),
-                CONSTRAINT fk_pagamento_gasto FOREIGN KEY (gasto_id) REFERENCES gasto(id)
-                    ON DELETE CASCADE ON UPDATE CASCADE,
-                CONSTRAINT fk_pagamento_participante FOREIGN KEY (participante_id) REFERENCES participante(id)
-                    ON DELETE RESTRICT ON UPDATE CASCADE
+                CONSTRAINT chk_pagamento_gasto_valor CHECK (valor_brl > 0)
             ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
             """
-        )
-        self._ensure_single_column_foreign_key(
-            cursor, "fk_pagamento_gasto", "gasto_id", "gasto", "id", "CASCADE"
-        )
-        self._ensure_single_column_foreign_key(
-            cursor, "fk_pagamento_participante", "participante_id", "participante", "id", "RESTRICT"
         )
         cursor.execute(
             """
@@ -351,31 +343,19 @@ class StorageManager:
         cursor.close()
 
     @staticmethod
-    def _ensure_single_column_foreign_key(cursor, constraint, column, referenced_table, referenced_column, on_delete):
+    def _drop_foreign_key_if_exists(cursor, table, constraint):
         cursor.execute(
             """
-            SELECT COLUMN_NAME, REFERENCED_TABLE_NAME, REFERENCED_COLUMN_NAME
+            SELECT COLUMN_NAME
             FROM information_schema.KEY_COLUMN_USAGE
-            WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'pagamento_gasto'
+            WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = %s
               AND CONSTRAINT_NAME = %s
             ORDER BY ORDINAL_POSITION
             """,
-            (constraint,),
+            (table, constraint),
         )
-        existing = cursor.fetchall()
-        expected = [(column, referenced_table, referenced_column)]
-        if existing and existing != expected:
-            cursor.execute(f"ALTER TABLE pagamento_gasto DROP FOREIGN KEY {constraint}")
-            existing = []
-        if not existing:
-            cursor.execute(
-                f"""
-                ALTER TABLE pagamento_gasto
-                ADD CONSTRAINT {constraint} FOREIGN KEY ({column})
-                REFERENCES {referenced_table}({referenced_column})
-                ON DELETE {on_delete} ON UPDATE CASCADE
-                """
-            )
+        if cursor.fetchall():
+            cursor.execute(f"ALTER TABLE {table} DROP FOREIGN KEY {constraint}")
 
     def _read_json(self):
         if not DATA_FILE.exists():

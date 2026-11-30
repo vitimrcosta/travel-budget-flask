@@ -273,28 +273,45 @@ class BackupServiceTests(unittest.TestCase):
             sql for sql in executed_sql
             if "CREATE TABLE IF NOT EXISTS pagamento_gasto" in sql
         )
-        self.assertIn("FOREIGN KEY (gasto_id) REFERENCES gasto(id)", payment_table_sql)
-        self.assertIn("FOREIGN KEY (participante_id) REFERENCES participante(id)", payment_table_sql)
+        self.assertNotIn("FOREIGN KEY", payment_table_sql)
 
     def test_mysql_migra_fks_compostas_legadas_de_pagamentos(self):
-        cursor = Mock()
-        cursor.fetchall.side_effect = [
-            [("gasto_id", "gasto", "id"), ("viagem_id", "gasto", "viagem_id")],
-            [("participante_id", "participante", "id"), ("viagem_id", "participante", "viagem_id")],
-        ]
+        manager = db_service.StorageManager.__new__(db_service.StorageManager)
+        manager._local = db_service.threading.local()
+        manager.conn = Mock()
+        cursor = manager.conn.cursor.return_value
 
-        db_service.StorageManager._ensure_single_column_foreign_key(
-            cursor, "fk_pagamento_gasto", "gasto_id", "gasto", "id", "CASCADE"
-        )
-        db_service.StorageManager._ensure_single_column_foreign_key(
-            cursor, "fk_pagamento_participante", "participante_id", "participante", "id", "RESTRICT"
-        )
+        def fetched_rows():
+            query, *params = cursor.execute.call_args.args
+            if "information_schema.KEY_COLUMN_USAGE" in query:
+                if "TABLE_NAME = %s" not in query:
+                    return []
+                table, constraint = params[0]
+                if table == "pagamento_gasto" and constraint == "fk_pagamento_gasto":
+                    return [("gasto_id",), ("viagem_id",)]
+                if table == "pagamento_gasto" and constraint == "fk_pagamento_participante":
+                    return [("participante_id",), ("viagem_id",)]
+                return []
+            return []
+
+        cursor.fetchall.side_effect = fetched_rows
+        cursor.fetchone.return_value = None
+
+        manager._create_tables()
 
         executed_sql = [call.args[0] for call in cursor.execute.call_args_list]
         self.assertIn("ALTER TABLE pagamento_gasto DROP FOREIGN KEY fk_pagamento_gasto", executed_sql)
         self.assertIn("ALTER TABLE pagamento_gasto DROP FOREIGN KEY fk_pagamento_participante", executed_sql)
-        self.assertTrue(any("FOREIGN KEY (gasto_id)" in sql for sql in executed_sql))
-        self.assertTrue(any("FOREIGN KEY (participante_id)" in sql for sql in executed_sql))
+        payment_table_sql = next(
+            sql for sql in executed_sql
+            if "CREATE TABLE IF NOT EXISTS pagamento_gasto" in sql
+        )
+        self.assertNotIn("FOREIGN KEY", payment_table_sql)
+        self.assertLess(
+            executed_sql.index("ALTER TABLE pagamento_gasto DROP FOREIGN KEY fk_pagamento_gasto"),
+            executed_sql.index(payment_table_sql),
+        )
+        self.assertFalse(any("ADD CONSTRAINT fk_pagamento_" in sql for sql in executed_sql))
 
     def test_mysql_rejeita_pagamento_de_participante_de_outra_viagem(self):
         cursor = Mock()
