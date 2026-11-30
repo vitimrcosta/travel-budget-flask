@@ -141,13 +141,5 @@ CREATE TABLE IF NOT EXISTS anexo (
     CONSTRAINT fk_anexo_viagem
         FOREIGN KEY (viagem_id) REFERENCES viagem(id)
         ON DELETE CASCADE
-        ON UPDATE CASCADE,
-    CONSTRAINT fk_anexo_gasto
-        FOREIGN KEY (gasto_id) REFERENCES gasto(id)
-        ON DELETE CASCADE
-        ON UPDATE CASCADE,
-    CONSTRAINT fk_anexo_atividade
-        FOREIGN KEY (atividade_id) REFERENCES atividade(id)
-        ON DELETE CASCADE
         ON UPDATE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;

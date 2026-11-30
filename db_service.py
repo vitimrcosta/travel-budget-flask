@@ -295,10 +295,6 @@ class StorageManager:
                 KEY idx_anexo_gasto (gasto_id, viagem_id),
                 KEY idx_anexo_atividade (atividade_id, viagem_id),
                 CONSTRAINT fk_anexo_viagem FOREIGN KEY (viagem_id) REFERENCES viagem(id)
-                    ON DELETE CASCADE ON UPDATE CASCADE,
-                CONSTRAINT fk_anexo_gasto FOREIGN KEY (gasto_id) REFERENCES gasto(id)
-                    ON DELETE CASCADE ON UPDATE CASCADE,
-                CONSTRAINT fk_anexo_atividade FOREIGN KEY (atividade_id) REFERENCES atividade(id)
                     ON DELETE CASCADE ON UPDATE CASCADE
             ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
             """
@@ -307,9 +303,9 @@ class StorageManager:
         stored_name_column = cursor.fetchone()
         if stored_name_column and stored_name_column[1].lower() != "varchar(768)":
             cursor.execute("ALTER TABLE anexo MODIFY COLUMN nome_armazenado VARCHAR(768) NOT NULL")
-        for constraint, column, referenced_table, index in (
-            ("fk_anexo_gasto", "gasto_id", "gasto", "idx_anexo_gasto"),
-            ("fk_anexo_atividade", "atividade_id", "atividade", "idx_anexo_atividade"),
+        for constraint, column, index in (
+            ("fk_anexo_gasto", "gasto_id", "idx_anexo_gasto"),
+            ("fk_anexo_atividade", "atividade_id", "idx_anexo_atividade"),
         ):
             cursor.execute("SHOW INDEX FROM anexo WHERE Key_name = %s", (index,))
             if not cursor.fetchall():
@@ -325,15 +321,8 @@ class StorageManager:
                 (constraint,),
             )
             foreign_key_columns = [row[0] for row in cursor.fetchall()]
-            if foreign_key_columns and foreign_key_columns != [column]:
+            if foreign_key_columns:
                 cursor.execute(f"ALTER TABLE anexo DROP FOREIGN KEY {constraint}")
-                foreign_key_columns = []
-            if not foreign_key_columns:
-                cursor.execute(
-                    f"ALTER TABLE anexo ADD CONSTRAINT {constraint} "
-                    f"FOREIGN KEY ({column}) REFERENCES {referenced_table}(id) "
-                    "ON DELETE CASCADE ON UPDATE CASCADE"
-                )
         cursor.execute("SHOW COLUMNS FROM anexo LIKE 'is_capa'")
         if cursor.fetchone() is None:
             cursor.execute("ALTER TABLE anexo ADD COLUMN is_capa BOOLEAN NOT NULL DEFAULT FALSE AFTER tamanho_bytes")

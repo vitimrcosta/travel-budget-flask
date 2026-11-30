@@ -252,6 +252,24 @@ class BackupServiceTests(unittest.TestCase):
                 [{"gasto_id": 9, "atividade_id": None}],
             )
 
+    def test_mysql_nao_cria_fks_opcionais_em_anexo(self):
+        manager = db_service.StorageManager.__new__(db_service.StorageManager)
+        manager._local = db_service.threading.local()
+        manager.conn = Mock()
+        cursor = manager.conn.cursor.return_value
+        cursor.fetchone.return_value = None
+        cursor.fetchall.return_value = []
+
+        manager._create_tables()
+
+        executed_sql = [
+            call.args[0]
+            for call in cursor.execute.call_args_list
+            if call.args and isinstance(call.args[0], str)
+        ]
+        self.assertFalse(any("ADD CONSTRAINT fk_anexo_gasto" in sql for sql in executed_sql))
+        self.assertFalse(any("ADD CONSTRAINT fk_anexo_atividade" in sql for sql in executed_sql))
+
     def test_edicao_cli_preserva_estado_da_categoria(self):
         trip = {"planejamento": [{"categoria": "Hotel", "valor_previsto": 100, "finalizada": True}]}
         with patch.object(main, "selecionar_viagem", return_value=trip), \
