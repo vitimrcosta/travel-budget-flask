@@ -1,4 +1,39 @@
 (() => {
+  document.querySelectorAll("[data-restore-progress]").forEach((form) => {
+    form.addEventListener("submit", () => {
+      if (form.dataset.restoreProgressLocked === "true") {
+        return;
+      }
+      form.dataset.restoreProgressLocked = "true";
+      form.querySelectorAll("button, input[type=\"file\"]").forEach((control) => {
+        control.disabled = true;
+      });
+
+      const overlay = document.createElement("div");
+      overlay.className = "restore-progress";
+      overlay.setAttribute("role", "status");
+      overlay.setAttribute("aria-live", "polite");
+      overlay.innerHTML = `
+        <div class="restore-progress-card">
+          <strong>Restaurando o backup</strong>
+          <p>Aguarde. Os dados e anexos estão sendo processados.</p>
+          <div class="restore-progress-track" aria-label="Processando restauração">
+            <span></span>
+          </div>
+        </div>
+      `;
+      const mode = form.dataset.restoreProgress;
+      if (mode === "validar") {
+        overlay.querySelector("strong").textContent = "Validando o backup";
+        overlay.querySelector("p").textContent = "Aguarde enquanto o arquivo é conferido.";
+      } else if (mode === "cancelar") {
+        overlay.querySelector("strong").textContent = "Cancelando";
+        overlay.querySelector("p").textContent = "Removendo a prévia temporária.";
+      }
+      document.body.appendChild(overlay);
+    });
+  });
+
   const themeToggle = document.querySelector("[data-theme-toggle]");
   if (themeToggle) {
     const themeLabel = themeToggle.querySelector("[data-theme-label]");

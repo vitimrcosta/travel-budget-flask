@@ -533,6 +533,7 @@ class WebAppTests(unittest.TestCase):
         page = response.get_data(as_text=True)
         self.assertIn("Desativado no deploy", page)
         self.assertIn("disco do serviço hospedado não é persistente", page)
+        self.assertIn('data-restore-progress="validar"', page)
         self.assertNotIn("Pasta de backup", page)
 
     def test_crud_web_com_validacao_de_periodo(self):
@@ -1445,6 +1446,7 @@ class WebAppTests(unittest.TestCase):
             )
             preview_page = preview_response.get_data(as_text=True)
             restore_token = re.search(r'name="restore_token" value="([a-f0-9]{32})"', preview_page).group(1)
+            self.assertIn('data-restore-progress="restaurar"', preview_page)
             self.assertIn("Backup Teste", preview_page)
             self.assertEqual(len(db_service.storage_manager.list_viagens()), 1)
 

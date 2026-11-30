@@ -24,13 +24,13 @@
         {% for trip in preview %}<article class="restore-preview-item"><div><strong>{{ trip.destino }}</strong><span>{{ trip.data_ida }} a {{ trip.data_volta }}</span></div><p>{{ trip.gastos }} gasto(s) · {{ trip.atividades }} atividade(s)</p></article>{% endfor %}
       </div>
       <p class="restore-notice">A restauração cria novas viagens. As originais não serão substituídas.</p>
-      <div class="form-actions"><form method="post" action="{{ url_for('restore_backup') }}"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><input type="hidden" name="restore_token" value="{{ restore_token }}"><button class="button button-secondary" type="submit" name="action" value="cancel">Cancelar</button></form><form method="post" action="{{ url_for('restore_backup') }}" onsubmit="return confirm('Importar como novas viagens? Os registros atuais serão mantidos.')"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><input type="hidden" name="restore_token" value="{{ restore_token }}"><button class="button button-primary" type="submit" name="action" value="confirm">Restaurar como cópia</button></form></div>
+      <div class="form-actions"><form method="post" action="{{ url_for('restore_backup') }}" data-restore-progress="cancelar"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><input type="hidden" name="restore_token" value="{{ restore_token }}"><button class="button button-secondary" type="submit" name="action" value="cancel">Cancelar</button></form><form method="post" action="{{ url_for('restore_backup') }}" data-restore-progress="restaurar" onsubmit="return confirm('Importar como novas viagens? Os registros atuais serão mantidos.')"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><input type="hidden" name="restore_token" value="{{ restore_token }}"><button class="button button-primary" type="submit" name="action" value="confirm">Restaurar como cópia</button></form></div>
     </section>
   {% else %}
     <section class="backup-panel" aria-labelledby="restore-title">
       <div class="section-title-row"><div><span class="eyebrow">IMPORTAÇÃO SEGURA</span><h2 id="restore-title">Restaurar um backup</h2></div></div>
       <p>Envie um ZIP com anexos ou um JSON legado. O conteúdo será validado e exibido para conferência antes da importação.</p>
-      <form class="backup-upload-form" method="post" enctype="multipart/form-data" action="{{ url_for('restore_backup') }}">
+      <form class="backup-upload-form" method="post" enctype="multipart/form-data" action="{{ url_for('restore_backup') }}" data-restore-progress="validar">
         <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
         <label>Arquivo de backup<input type="file" name="backup_file" accept=".json,.zip,application/json,application/zip" required><small class="field-hint">JSON legado ou ZIP com anexos · limite de 100 MB.</small></label>
         <button class="button button-primary" type="submit">Validar arquivo</button>
