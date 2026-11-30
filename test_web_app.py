@@ -137,6 +137,33 @@ class BackupServiceTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "MySQL obrigatório"):
                 db_service.StorageManager()
 
+    def test_listagem_da_interface_nao_carrega_viagens_completas(self):
+        manager = db_service.StorageManager.__new__(db_service.StorageManager)
+        manager._local = db_service.threading.local()
+        manager.mysql_enabled = True
+        manager.conn = Mock()
+        cursor = manager.conn.cursor.return_value
+        cursor.fetchall.return_value = [{
+            "id": 7,
+            "destino": "Lisboa",
+            "bandeira": "PT",
+            "data_ida": date(2026, 6, 10),
+            "data_volta": date(2026, 6, 15),
+        }]
+
+        result = manager.list_viagem_resumos()
+
+        self.assertEqual(result, [{
+            "id": 7,
+            "destino": "Lisboa",
+            "bandeira": "PT",
+            "data_ida": "10/06/2026",
+            "data_volta": "15/06/2026",
+        }])
+        executed_sql = cursor.execute.call_args.args[0]
+        self.assertNotIn("JOIN", executed_sql)
+        self.assertNotIn("pagamento_gasto", executed_sql)
+
     def test_leitura_cloudinary_e_validada_e_limitada(self):
         with patch.dict("os.environ", {"CLOUDINARY_CLOUD_NAME": "test-cloud"}):
             response = Mock()

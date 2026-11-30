@@ -259,7 +259,7 @@ def format_payment_people(payments):
 def add_template_context():
     daily_backups_disabled = os.getenv("DISABLE_DAILY_BACKUPS", "").strip().lower() in {"1", "true", "yes"}
     return {
-        "trips": [] if request.endpoint in {"login", "offline_page"} else storage_manager.list_viagens(),
+        "trips": [] if request.endpoint in {"login", "offline_page"} else storage_manager.list_viagem_resumos(),
         "selected_trip_id": session.get("selected_trip_id"),
         "mysql_available": storage_manager.mysql_enabled,
         "currency_codes": SUPPORTED_CURRENCIES,

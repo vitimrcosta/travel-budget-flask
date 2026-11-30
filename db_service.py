@@ -1,6 +1,7 @@
 import json
 import os
 import threading
+import time
 from copy import deepcopy
 from datetime import datetime
 from decimal import Decimal, ROUND_HALF_UP
@@ -57,13 +58,18 @@ class StorageManager:
         self._ensure_daily_backup()
 
     def ensure_connection(self):
-        """Garante uma conexão viva para a thread atual (o Aiven encerra conexões ociosas)."""
+        """Mantém uma conexão viva sem testar o banco em toda requisição."""
         if not self.mysql_enabled:
             return
         conn = self.conn
+        last_ping = getattr(self._local, "last_ping", 0)
+        now = time.monotonic()
+        if conn is not None and now - last_ping < 30:
+            return
         try:
             if conn is not None:
                 conn.ping(reconnect=True, attempts=2, delay=1)
+                self._local.last_ping = now
                 return
         except Exception:
             try:
@@ -75,6 +81,7 @@ class StorageManager:
 
             self.conn = mysql.connector.connect(**DB_CONFIG)
             self.mysql_error = None
+            self._local.last_ping = time.monotonic()
         except Exception as exc:  # pragma: no cover - depende da rede
             self.conn = None
             self.mysql_error = exc
@@ -493,6 +500,40 @@ class StorageManager:
         viagem_ids = [row[0] for row in cursor.fetchall()]
         cursor.close()
         return [self.get_viagem(viagem_id) for viagem_id in viagem_ids]
+
+    def list_viagem_resumos(self):
+        if not self.mysql_enabled or not self.conn:
+            return [
+                {
+                    "id": viagem["id"],
+                    "destino": viagem["destino"],
+                    "bandeira": normalize_country_code(viagem.get("bandeira"), strict=False),
+                    "data_ida": viagem["data_ida"],
+                    "data_volta": viagem["data_volta"],
+                }
+                for viagem in self._json_viagens()
+            ]
+
+        cursor = self.conn.cursor(dictionary=True)
+        cursor.execute(
+            """
+            SELECT id, destino, bandeira, data_ida, data_volta
+            FROM viagem
+            ORDER BY data_ida DESC, id DESC
+            """
+        )
+        rows = cursor.fetchall()
+        cursor.close()
+        return [
+            {
+                "id": row["id"],
+                "destino": row["destino"],
+                "bandeira": normalize_country_code(row.get("bandeira"), strict=False),
+                "data_ida": self._parse_date_from_db(row["data_ida"]),
+                "data_volta": self._parse_date_from_db(row["data_volta"]),
+            }
+            for row in rows
+        ]
 
     def get_viagem(self, viagem_id=None):
         if not self.mysql_enabled or not self.conn:
