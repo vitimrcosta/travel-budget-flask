@@ -269,6 +269,43 @@ class BackupServiceTests(unittest.TestCase):
         ]
         self.assertFalse(any("ADD CONSTRAINT fk_anexo_gasto" in sql for sql in executed_sql))
         self.assertFalse(any("ADD CONSTRAINT fk_anexo_atividade" in sql for sql in executed_sql))
+        payment_table_sql = next(
+            sql for sql in executed_sql
+            if "CREATE TABLE IF NOT EXISTS pagamento_gasto" in sql
+        )
+        self.assertIn("FOREIGN KEY (gasto_id) REFERENCES gasto(id)", payment_table_sql)
+        self.assertIn("FOREIGN KEY (participante_id) REFERENCES participante(id)", payment_table_sql)
+
+    def test_mysql_migra_fks_compostas_legadas_de_pagamentos(self):
+        cursor = Mock()
+        cursor.fetchall.side_effect = [
+            [("gasto_id", "gasto", "id"), ("viagem_id", "gasto", "viagem_id")],
+            [("participante_id", "participante", "id"), ("viagem_id", "participante", "viagem_id")],
+        ]
+
+        db_service.StorageManager._ensure_single_column_foreign_key(
+            cursor, "fk_pagamento_gasto", "gasto_id", "gasto", "id", "CASCADE"
+        )
+        db_service.StorageManager._ensure_single_column_foreign_key(
+            cursor, "fk_pagamento_participante", "participante_id", "participante", "id", "RESTRICT"
+        )
+
+        executed_sql = [call.args[0] for call in cursor.execute.call_args_list]
+        self.assertIn("ALTER TABLE pagamento_gasto DROP FOREIGN KEY fk_pagamento_gasto", executed_sql)
+        self.assertIn("ALTER TABLE pagamento_gasto DROP FOREIGN KEY fk_pagamento_participante", executed_sql)
+        self.assertTrue(any("FOREIGN KEY (gasto_id)" in sql for sql in executed_sql))
+        self.assertTrue(any("FOREIGN KEY (participante_id)" in sql for sql in executed_sql))
+
+    def test_mysql_rejeita_pagamento_de_participante_de_outra_viagem(self):
+        cursor = Mock()
+        cursor.fetchall.side_effect = [[(7,)], [(8, "Alice")]]
+
+        with self.assertRaisesRegex(ValueError, "pagador não pertence a esta viagem"):
+            db_service.storage_manager._sync_expense_payments(
+                cursor,
+                1,
+                [{"id": 7, "pagamentos": [{"participante_id": 9, "valor_brl": 10}]}],
+            )
 
     def test_mysql_remove_fks_legadas_antes_de_alterar_anexo(self):
         manager = db_service.StorageManager.__new__(db_service.StorageManager)

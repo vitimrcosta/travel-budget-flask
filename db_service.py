@@ -269,12 +269,18 @@ class StorageManager:
                 KEY idx_pagamento_gasto (gasto_id, viagem_id),
                 KEY idx_pagamento_participante (participante_id, viagem_id),
                 CONSTRAINT chk_pagamento_gasto_valor CHECK (valor_brl > 0),
-                CONSTRAINT fk_pagamento_gasto FOREIGN KEY (gasto_id, viagem_id) REFERENCES gasto(id, viagem_id)
+                CONSTRAINT fk_pagamento_gasto FOREIGN KEY (gasto_id) REFERENCES gasto(id)
                     ON DELETE CASCADE ON UPDATE CASCADE,
-                CONSTRAINT fk_pagamento_participante FOREIGN KEY (participante_id, viagem_id) REFERENCES participante(id, viagem_id)
+                CONSTRAINT fk_pagamento_participante FOREIGN KEY (participante_id) REFERENCES participante(id)
                     ON DELETE RESTRICT ON UPDATE CASCADE
             ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
             """
+        )
+        self._ensure_single_column_foreign_key(
+            cursor, "fk_pagamento_gasto", "gasto_id", "gasto", "id", "CASCADE"
+        )
+        self._ensure_single_column_foreign_key(
+            cursor, "fk_pagamento_participante", "participante_id", "participante", "id", "RESTRICT"
         )
         cursor.execute(
             """
@@ -343,6 +349,33 @@ class StorageManager:
                 cursor.execute(f"ALTER TABLE atividade ADD COLUMN {column} {definition}")
         self.conn.commit()
         cursor.close()
+
+    @staticmethod
+    def _ensure_single_column_foreign_key(cursor, constraint, column, referenced_table, referenced_column, on_delete):
+        cursor.execute(
+            """
+            SELECT COLUMN_NAME, REFERENCED_TABLE_NAME, REFERENCED_COLUMN_NAME
+            FROM information_schema.KEY_COLUMN_USAGE
+            WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'pagamento_gasto'
+              AND CONSTRAINT_NAME = %s
+            ORDER BY ORDINAL_POSITION
+            """,
+            (constraint,),
+        )
+        existing = cursor.fetchall()
+        expected = [(column, referenced_table, referenced_column)]
+        if existing and existing != expected:
+            cursor.execute(f"ALTER TABLE pagamento_gasto DROP FOREIGN KEY {constraint}")
+            existing = []
+        if not existing:
+            cursor.execute(
+                f"""
+                ALTER TABLE pagamento_gasto
+                ADD CONSTRAINT {constraint} FOREIGN KEY ({column})
+                REFERENCES {referenced_table}({referenced_column})
+                ON DELETE {on_delete} ON UPDATE CASCADE
+                """
+            )
 
     def _read_json(self):
         if not DATA_FILE.exists():
@@ -743,12 +776,18 @@ class StorageManager:
 
     def _sync_expense_payments(self, cursor, viagem_id, expenses):
         cursor.execute("DELETE FROM pagamento_gasto WHERE viagem_id = %s", (viagem_id,))
+        cursor.execute("SELECT id FROM gasto WHERE viagem_id = %s", (viagem_id,))
+        expense_ids = {row[0] for row in cursor.fetchall()}
         cursor.execute("SELECT id, nome FROM participante WHERE viagem_id = %s", (viagem_id,))
-        ids_por_nome = {name.casefold(): person_id for person_id, name in cursor.fetchall()}
+        participants = cursor.fetchall()
+        ids_por_nome = {name.casefold(): person_id for person_id, name in participants}
+        participant_ids = {person_id for person_id, _ in participants}
         for expense in expenses:
             expense_id = expense.get("id")
             if expense_id is None:
                 continue
+            if expense_id not in expense_ids:
+                raise ValueError("O gasto associado ao pagamento não pertence a esta viagem.")
             for payment in expense.get("pagamentos", []):
                 participant_id = payment.get("participante_id")
                 participant_name = (payment.get("participante_nome") or "").strip()
@@ -756,6 +795,8 @@ class StorageManager:
                     participant_id = ids_por_nome.get(participant_name.casefold())
                     if participant_id is None:
                         raise ValueError(f"O pagador {participant_name} não pertence a esta viagem.")
+                if participant_id is not None and participant_id not in participant_ids:
+                    raise ValueError("O pagador não pertence a esta viagem.")
                 cursor.execute(
                     """
                     INSERT INTO pagamento_gasto
