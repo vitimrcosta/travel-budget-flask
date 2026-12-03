@@ -1594,8 +1594,10 @@ def expense_form(trip_id, item_id=None):
             trip.setdefault("gastos", []).append(values)
         else:
             item.update(values)
-        storage_manager.save_viagem(trip)
-        saved_expense = item if item is not None else values
+        expense_to_save = item if item is not None else values
+        saved_expense_id = storage_manager.save_expense(trip_id, expense_to_save)
+        saved_expense = expense_to_save
+        saved_expense["id"] = saved_expense_id
         if uploads:
             try:
                 save_trip_attachments(trip, uploads, expense_id=saved_expense["id"])
@@ -1619,16 +1621,10 @@ def expense_form(trip_id, item_id=None):
 
 @app.post("/trips/<int:trip_id>/expenses/<int:item_id>/delete")
 def delete_expense(trip_id, item_id):
-    trip = get_trip_or_404(trip_id)
-    expenses = trip.get("gastos", [])
-    expense = next((expense for expense in expenses if expense.get("id") == item_id), None)
-    if expense is None:
+    deleted, attachments = storage_manager.delete_expense(trip_id, item_id)
+    if not deleted:
         abort(404)
-    removed_attachments = [attachment for attachment in trip.get("anexos", []) if attachment.get("gasto_id") == item_id]
-    trip["anexos"] = [attachment for attachment in trip.get("anexos", []) if attachment.get("gasto_id") != item_id]
-    trip["gastos"] = [expense for expense in expenses if expense.get("id") != item_id]
-    storage_manager.save_viagem(trip)
-    for attachment in removed_attachments:
+    for attachment in attachments:
         attachment_service.delete_attachment(attachment["nome_armazenado"])
     flash("Gasto removido.", "success")
     return redirect(url_for(

@@ -1,4 +1,39 @@
 (() => {
+  document.querySelectorAll("form[data-expense-delete]").forEach((form) => {
+    form.addEventListener("submit", (event) => {
+      event.preventDefault();
+      if (form.dataset.deleteLocked === "true") return;
+      form.dataset.deleteLocked = "true";
+      const button = form.querySelector("button");
+      button.disabled = true;
+      button.textContent = "Removendo...";
+
+      const expenseId = form.action.match(/expenses\/(\d+)\/delete/);
+      if (expenseId) {
+        document.querySelectorAll(`[data-expense-row="${expenseId[1]}"], [data-expense-card="${expenseId[1]}"]`)
+          .forEach((element) => {
+            element.remove();
+          });
+      }
+
+      fetch(form.action, {
+        method: "POST",
+        body: new FormData(form),
+        headers: { "X-Requested-With": "XMLHttpRequest" },
+        credentials: "same-origin",
+        redirect: "follow",
+      }).then((response) => {
+        if (response.redirected || response.url) {
+          window.location.assign(response.url);
+        } else {
+          window.location.reload();
+        }
+      }).catch(() => {
+        window.location.reload();
+      });
+    });
+  });
+
   document.querySelectorAll("form.edit-form, form.category-add-form").forEach((form) => {
     form.addEventListener("submit", () => {
       if (form.dataset.submitLocked === "true") {

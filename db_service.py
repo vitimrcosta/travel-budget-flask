@@ -750,6 +750,153 @@ class StorageManager:
         converted = Decimal(str(valor_original)) * Decimal(str(cotacao))
         return float(converted.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
 
+    def save_expense(self, viagem_id, expense):
+        if not self.mysql_enabled or not self.conn:
+            dados = self._read_json()
+            viagens = dados.get("viagens", [])
+            trip = next((item for item in viagens if item.get("id") == viagem_id), None)
+            if trip is None:
+                trip = next((item for item in dados.get("viagens", []) if item.get("id") == viagem_id), None)
+            if trip is not None:
+                expenses = trip.setdefault("gastos", [])
+                expense_id = expense.get("id")
+                if expense_id:
+                    for index, existing in enumerate(expenses):
+                        if existing.get("id") == expense_id:
+                            expenses[index] = deepcopy(expense)
+                            break
+                    else:
+                        expenses.append(deepcopy(expense))
+                else:
+                    expense_id = max((int(item.get("id", 0)) for item in expenses), default=0) + 1
+                    expense["id"] = expense_id
+                    expenses.append(deepcopy(expense))
+                dados.pop("viagem", None)
+                dados["viagens"] = viagens
+                self._write_json(dados)
+                self._invalidate_cache(viagem_id)
+                return expense_id
+            raise RuntimeError("Viagem não encontrada no armazenamento local.")
+
+        self.ensure_connection()
+        if not self.conn:
+            raise RuntimeError("Não foi possível estabelecer conexão com o banco de dados.")
+
+        cursor = self.conn.cursor()
+        expense_id = expense.get("id")
+        values = (
+            self._format_date_to_db(expense["data_gasto"]),
+            expense["descricao"],
+            expense["categoria"],
+            expense["moeda"],
+            float(expense["valor_original"]),
+            float(expense["cotacao"]),
+            expense.get("forma_pagamento") or None,
+            expense.get("observacao") or None,
+            bool(expense.get("pago", False)),
+        )
+        if expense_id:
+            cursor.execute(
+                """
+                UPDATE gasto
+                SET data_gasto = %s, descricao = %s, categoria = %s, moeda = %s,
+                    valor_original = %s, cotacao = %s, forma_pagamento = %s,
+                    observacao = %s, pago = %s
+                WHERE id = %s AND viagem_id = %s
+                """,
+                (*values, expense_id, viagem_id),
+            )
+        else:
+            cursor.execute(
+                """
+                INSERT INTO gasto
+                    (viagem_id, data_gasto, descricao, categoria, moeda,
+                     valor_original, cotacao, forma_pagamento, observacao, pago)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                """,
+                (viagem_id, *values),
+            )
+            expense_id = cursor.lastrowid
+            expense["id"] = expense_id
+
+        cursor.execute(
+            "DELETE FROM pagamento_gasto WHERE viagem_id = %s AND gasto_id = %s",
+            (viagem_id, expense_id),
+        )
+        for payment in expense.get("pagamentos", []):
+            cursor.execute(
+                """
+                INSERT INTO pagamento_gasto
+                    (viagem_id, gasto_id, participante_id, valor_brl, forma_pagamento)
+                VALUES (%s, %s, %s, %s, %s)
+                """,
+                (
+                    viagem_id,
+                    expense_id,
+                    payment.get("participante_id") or None,
+                    float(payment["valor_brl"]),
+                    payment.get("forma_pagamento") or None,
+                ),
+            )
+        self.conn.commit()
+        cursor.close()
+        self._invalidate_cache(viagem_id)
+        return expense_id
+
+    def delete_expense(self, viagem_id, expense_id):
+        if not self.mysql_enabled or not self.conn:
+            dados = self._read_json()
+            viagens = dados.get("viagens", [])
+            trip = next((item for item in viagens if item.get("id") == viagem_id), None)
+            if trip is None:
+                return False, []
+            expenses = trip.get("gastos", [])
+            expense = next((item for item in expenses if item.get("id") == expense_id), None)
+            if expense is None:
+                return False, []
+            attachments = [
+                attachment for attachment in trip.get("anexos", [])
+                if attachment.get("gasto_id") == expense_id
+            ]
+            trip["gastos"] = [item for item in expenses if item.get("id") != expense_id]
+            trip["anexos"] = [
+                attachment for attachment in trip.get("anexos", [])
+                if attachment.get("gasto_id") != expense_id
+            ]
+            dados.pop("viagem", None)
+            dados["viagens"] = viagens
+            self._write_json(dados)
+            self._invalidate_cache(viagem_id)
+            return True, attachments
+
+        self.ensure_connection()
+        if not self.conn:
+            raise RuntimeError("Não foi possível estabelecer conexão com o banco de dados.")
+
+        cursor = self.conn.cursor(dictionary=True)
+        cursor.execute(
+            "SELECT id, nome_armazenado FROM anexo WHERE viagem_id = %s AND gasto_id = %s",
+            (viagem_id, expense_id),
+        )
+        attachments = cursor.fetchall() or []
+        cursor.execute(
+            "DELETE FROM pagamento_gasto WHERE viagem_id = %s AND gasto_id = %s",
+            (viagem_id, expense_id),
+        )
+        cursor.execute(
+            "DELETE FROM anexo WHERE viagem_id = %s AND gasto_id = %s",
+            (viagem_id, expense_id),
+        )
+        cursor.execute(
+            "DELETE FROM gasto WHERE viagem_id = %s AND id = %s",
+            (viagem_id, expense_id),
+        )
+        deleted = cursor.rowcount > 0
+        self.conn.commit()
+        cursor.close()
+        self._invalidate_cache(viagem_id)
+        return deleted, attachments
+
     def save_viagem(self, viagem):
         if not self.mysql_enabled or not self.conn:
             dados = self._read_json()
