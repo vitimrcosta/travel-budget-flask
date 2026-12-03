@@ -46,6 +46,7 @@ def _strip_ids(trip):
     expense_refs = {item.get("id"): index for index, item in enumerate(copied_trip.get("gastos", []))}
     activity_refs = {item.get("id"): index for index, item in enumerate(copied_trip.get("atividades", []))}
     copied_trip.pop("id", None)
+    copied_trip.pop("_rev", None)
     for collection in ("gastos", "atividades", "reservas", "planejamento", "pessoas"):
         for item in copied_trip.get(collection, []):
             if collection == "gastos":

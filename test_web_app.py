@@ -1,4 +1,6 @@
+import itertools
 import unittest
+from copy import deepcopy
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 import json
@@ -141,13 +143,11 @@ class BackupServiceTests(unittest.TestCase):
         manager = db_service.StorageManager.__new__(db_service.StorageManager)
         manager._local = db_service.threading.local()
         manager.mysql_enabled = True
-        manager.conn = Mock()
         manager._cache_lock = db_service.threading.Lock()
         manager._trip_cache = {}
         manager._summary_cache = None
         manager._summary_cache_expires = 0
-        cursor = manager.conn.cursor.return_value
-        cursor.fetchall.return_value = [{
+        rows = [{
             "id": 7,
             "destino": "Lisboa",
             "bandeira": "PT",
@@ -155,7 +155,9 @@ class BackupServiceTests(unittest.TestCase):
             "data_volta": date(2026, 6, 15),
         }]
 
-        result = manager.list_viagem_resumos()
+        with patch.object(manager, "_read_batch", return_value=[(rows, 1, 0)]) as read_batch:
+            result = manager.list_viagem_resumos()
+            manager.list_viagem_resumos()
 
         self.assertEqual(result, [{
             "id": 7,
@@ -164,7 +166,8 @@ class BackupServiceTests(unittest.TestCase):
             "data_ida": "10/06/2026",
             "data_volta": "15/06/2026",
         }])
-        executed_sql = cursor.execute.call_args.args[0]
+        read_batch.assert_called_once()
+        executed_sql = read_batch.call_args.args[0][0][0]
         self.assertNotIn("JOIN", executed_sql)
         self.assertNotIn("pagamento_gasto", executed_sql)
 
@@ -173,7 +176,6 @@ class BackupServiceTests(unittest.TestCase):
         manager._local = db_service.threading.local()
         manager.mysql_enabled = True
         stale = Mock()
-        stale.is_connected.return_value = False
         stale.ping.side_effect = Exception("inativa")
         stale.close = Mock()
         manager.conn = stale
@@ -181,12 +183,25 @@ class BackupServiceTests(unittest.TestCase):
 
         with patch("mysql.connector.connect") as connect:
             fresh = Mock()
-            fresh.is_connected.return_value = True
             connect.return_value = fresh
             manager.ensure_connection()
 
         stale.close.assert_called_once()
         self.assertIs(manager.conn, fresh)
+
+    def test_conexao_em_uso_continuo_nao_vai_ao_banco_a_cada_requisicao(self):
+        manager = db_service.StorageManager.__new__(db_service.StorageManager)
+        manager._local = db_service.threading.local()
+        manager.mysql_enabled = True
+        active = Mock()
+        manager.conn = active
+        manager._local.last_used = db_service.time.monotonic()
+
+        manager.ensure_connection()
+        manager.ensure_connection()
+
+        active.ping.assert_not_called()
+        active.is_connected.assert_not_called()
 
     def test_leitura_cloudinary_e_validada_e_limitada(self):
         with patch.dict("os.environ", {"CLOUDINARY_CLOUD_NAME": "test-cloud"}):
@@ -277,30 +292,41 @@ class BackupServiceTests(unittest.TestCase):
                 self.assertIs(restored["anexos"][0]["is_capa"], expected)
 
     def test_mysql_sincroniza_estado_da_categoria(self):
-        cursor = Mock()
-        cursor.fetchall.return_value = [(7, "Hotel")]
-        db_service.storage_manager._sync_planning(cursor, 1, [
-            {"categoria": "Hotel", "valor_previsto": 100, "finalizada": True},
-            {"categoria": "Passeios", "valor_previsto": 50},
-        ])
-        cursor.execute.assert_any_call(
-            "UPDATE planejamento_categoria SET valor_previsto = %s, finalizada = %s WHERE id = %s",
-            (100.0, True, 7),
+        statements, _, _ = MysqlWritePlanTests.plan(
+            baseline={"planejamento": [
+                {"id": 7, "categoria": "Hotel", "valor_previsto": 50.0, "finalizada": False},
+            ]},
+            viagem={"planejamento": [
+                {"id": 7, "categoria": "Hotel", "valor_previsto": 100, "finalizada": True},
+                {"categoria": "Passeios", "valor_previsto": 50},
+            ]},
         )
-        cursor.execute.assert_any_call(
-            "INSERT INTO planejamento_categoria (viagem_id, categoria, valor_previsto, finalizada) VALUES (%s, %s, %s, %s)",
-            (1, "Passeios", 50.0, False),
+
+        self.assertIn(
+            (
+                "UPDATE planejamento_categoria SET categoria = %s, valor_previsto = %s, finalizada = %s "
+                "WHERE id = %s AND viagem_id = %s",
+                ("Hotel", 100.0, True, 7, 1),
+            ),
+            statements,
+        )
+        self.assertIn(
+            (
+                "INSERT INTO planejamento_categoria (viagem_id, categoria, valor_previsto, finalizada) "
+                "VALUES (%s, %s, %s, %s)",
+                (1, "Passeios", 50.0, False),
+            ),
+            statements,
         )
 
     def test_mysql_rejeita_anexo_ligado_a_gasto_de_outra_viagem(self):
-        cursor = Mock()
-        cursor.fetchall.side_effect = [[(7,)], [(8,)], []]
-
         with self.assertRaisesRegex(ValueError, "não pertence a esta viagem"):
-            db_service.storage_manager._sync_attachments(
-                cursor,
-                1,
-                [{"gasto_id": 9, "atividade_id": None}],
+            MysqlWritePlanTests.plan(
+                baseline={"gastos": [MysqlWritePlanTests.gasto(7)]},
+                viagem={
+                    "gastos": [MysqlWritePlanTests.gasto(7)],
+                    "anexos": [{"gasto_id": 9, "atividade_id": None}],
+                },
             )
 
     def test_mysql_nao_cria_fks_opcionais_em_anexo(self):
@@ -365,14 +391,18 @@ class BackupServiceTests(unittest.TestCase):
         self.assertFalse(any("ADD CONSTRAINT fk_pagamento_" in sql for sql in executed_sql))
 
     def test_mysql_rejeita_pagamento_de_participante_de_outra_viagem(self):
-        cursor = Mock()
-        cursor.fetchall.side_effect = [[(7,)], [(8, "Alice")]]
-
         with self.assertRaisesRegex(ValueError, "pagador não pertence a esta viagem"):
-            db_service.storage_manager._sync_expense_payments(
-                cursor,
-                1,
-                [{"id": 7, "pagamentos": [{"participante_id": 9, "valor_brl": 10}]}],
+            MysqlWritePlanTests.plan(
+                baseline={
+                    "gastos": [MysqlWritePlanTests.gasto(7)],
+                    "pessoas": [{"id": 8, "nome": "Alice"}],
+                },
+                viagem={
+                    "gastos": [{**MysqlWritePlanTests.gasto(7), "pagamentos": [
+                        {"participante_id": 9, "valor_brl": 10},
+                    ]}],
+                    "pessoas": [{"id": 8, "nome": "Alice"}],
+                },
             )
 
     def test_mysql_remove_fks_legadas_antes_de_alterar_anexo(self):
@@ -465,6 +495,276 @@ class BackupServiceTests(unittest.TestCase):
             attachment_service.prepare_upload(
                 FileStorage(stream=BytesIO(b"conteudo que nao e PDF"), filename="recibo.pdf")
             )
+
+
+class MysqlWritePlanTests(unittest.TestCase):
+    """Gravação incremental: o que cada operação envia ao banco e em quantas idas."""
+
+    HEADER = ("Lisboa", None, "2026-06-10", "2026-06-15")
+
+    @staticmethod
+    def gasto(item_id=None, **extra):
+        item = {
+            "data_gasto": "12/06/2026", "descricao": "Museu", "categoria": "Passeios",
+            "moeda": "BRL", "valor_original": 50.0, "cotacao": 1.0,
+            "forma_pagamento": "Pix", "observacao": "", "pago": True, "pagamentos": [],
+        }
+        if item_id is not None:
+            item["id"] = item_id
+        item.update(extra)
+        return item
+
+    @staticmethod
+    def trip(**collections):
+        base = {"id": 1, "destino": "Lisboa", "bandeira": "", "data_ida": "10/06/2026", "data_volta": "15/06/2026"}
+        base.update(collections)
+        return base
+
+    @classmethod
+    def plan(cls, baseline, viagem, header=None):
+        manager = db_service.StorageManager.__new__(db_service.StorageManager)
+        return manager._plan_trip_changes(
+            cls.trip(**viagem), cls.trip(**baseline), header or cls.HEADER, False
+        )
+
+    @staticmethod
+    def manager():
+        manager = db_service.StorageManager.__new__(db_service.StorageManager)
+        manager._local = db_service.threading.local()
+        manager._cache_lock = db_service.threading.Lock()
+        manager._trip_cache = {}
+        manager._snapshots = {}
+        manager._revisions = itertools.count(1)
+        manager._summary_cache = None
+        manager._summary_cache_expires = 0
+        manager._backup_suspended = True
+        manager._multi_statements = True
+        manager.mysql_enabled = True
+        return manager
+
+    def test_sem_alteracoes_nao_gera_instrucoes(self):
+        gasto = self.gasto(5, pagamentos=[{"participante_id": None, "valor_brl": 10.0, "forma_pagamento": ""}])
+
+        statements, inserts, header_changed = self.plan(
+            baseline={"gastos": [gasto]}, viagem={"gastos": [deepcopy(gasto)]}
+        )
+
+        self.assertEqual((statements, inserts, header_changed), ([], [], False))
+
+    def test_editar_um_gasto_atualiza_somente_esse_gasto(self):
+        statements, _, _ = self.plan(
+            baseline={"gastos": [self.gasto(1), self.gasto(2, descricao="Taxi")]},
+            viagem={"gastos": [self.gasto(1), self.gasto(2, descricao="Táxi")]},
+        )
+
+        self.assertEqual(len(statements), 1)
+        self.assertTrue(statements[0][0].startswith("UPDATE gasto SET"))
+        self.assertEqual(statements[0][1][-2:], (2, 1))
+        self.assertIn("Táxi", statements[0][1])
+
+    def test_gasto_novo_com_pagador_vai_num_unico_lote_com_variavel_de_sessao(self):
+        pessoas = [{"id": 8, "nome": "Alice"}]
+        novo = self.gasto(pagamentos=[{"participante_id": 8, "valor_brl": 50.0, "forma_pagamento": "Pix"}])
+
+        statements, inserts, _ = self.plan(
+            baseline={"pessoas": pessoas}, viagem={"pessoas": pessoas, "gastos": [novo]}
+        )
+
+        self.assertTrue(statements[0][0].startswith("INSERT INTO gasto"))
+        self.assertEqual(statements[1], ("SET @g0 = LAST_INSERT_ID()", ()))
+        self.assertIn("@g0", statements[2][0])
+        self.assertEqual(statements[2][1], (1, 8, 50.0, "Pix"))
+        self.assertEqual(inserts, [(0, novo)])
+
+    def test_remover_gasto_apaga_anexos_e_pagamentos_no_mesmo_lote(self):
+        gasto = self.gasto(3, pagamentos=[{"id": 1, "participante_id": None, "valor_brl": 50.0, "forma_pagamento": ""}])
+        anexo = {
+            "id": 4, "gasto_id": 3, "atividade_id": None, "nome_original": "a.pdf",
+            "nome_armazenado": "x", "mime_type": "application/pdf", "tamanho_bytes": 1, "is_capa": 0,
+        }
+
+        statements, _, _ = self.plan(
+            baseline={"gastos": [gasto], "anexos": [anexo]}, viagem={"gastos": [], "anexos": []}
+        )
+
+        self.assertEqual(
+            [sql.split(" WHERE")[0] for sql, _ in statements],
+            ["DELETE FROM anexo", "DELETE FROM pagamento_gasto", "DELETE FROM gasto"],
+        )
+
+    def test_editar_reserva_gera_um_unico_update(self):
+        reserva = {
+            "id": 9, "tipo": "hospedagem", "fornecedor": "Hotel", "data_inicio": "12/06/2026",
+            "data_fim": "14/06/2026", "situacao": "pendente",
+        }
+
+        statements, _, _ = self.plan(
+            baseline={"reservas": [reserva]},
+            viagem={"reservas": [{**reserva, "situacao": "confirmada"}]},
+        )
+
+        self.assertEqual(len(statements), 1)
+        self.assertTrue(statements[0][0].startswith("UPDATE reserva SET"))
+
+    def test_categoria_sem_id_reaproveita_a_linha_existente_pelo_nome(self):
+        categoria = {"categoria": "Hotel", "valor_previsto": 80}
+
+        statements, inserts, _ = self.plan(
+            baseline={"planejamento": [{"id": 7, "categoria": "Hotel", "valor_previsto": 50.0, "finalizada": False}]},
+            viagem={"planejamento": [categoria]},
+        )
+
+        self.assertEqual(categoria["id"], 7)
+        self.assertEqual(inserts, [])
+        self.assertTrue(statements[0][0].startswith("UPDATE planejamento_categoria"))
+
+    def test_mudar_o_cabecalho_atualiza_a_viagem(self):
+        statements, _, header_changed = self.plan(
+            baseline={}, viagem={}, header=("Roma", None, "2026-06-10", "2026-06-15")
+        )
+
+        self.assertTrue(header_changed)
+        self.assertTrue(statements[0][0].startswith("UPDATE viagem SET"))
+
+    def test_gravar_publica_o_estado_novo_no_cache_na_mesma_ida(self):
+        manager = self.manager()
+        header_row = {
+            "id": 1, "destino": "Lisboa", "bandeira": "",
+            "data_ida": date(2026, 6, 10), "data_volta": date(2026, 6, 15),
+        }
+        novo = self.gasto()
+        viagem = self.trip(gastos=[novo], _rev=3)
+
+        def fake_batch(statements, **kwargs):
+            reads = [([header_row], 1, 0)] + [([], 0, 0)] * 7
+            return [(None, 1, 42)] * (len(statements) - 8) + reads
+
+        with patch.object(manager, "_baseline_for", return_value=self.trip()), \
+             patch.object(manager, "_ensure_daily_backup"), \
+             patch.object(manager, "_execute_batch", side_effect=fake_batch) as batch:
+            manager.save_viagem(viagem)
+        with patch.object(manager, "_read_batch") as read:
+            cached = manager.get_viagem(1)
+
+        batch.assert_called_once()
+        read.assert_not_called()
+        self.assertEqual(viagem["_rev"], cached["_rev"])
+        self.assertNotEqual(viagem["_rev"], 3)
+
+    def test_gravar_gasto_novo_usa_uma_ida_ao_banco_e_atribui_o_id(self):
+        manager = self.manager()
+        novo = self.gasto()
+        viagem = self.trip(gastos=[novo], _rev=3)
+
+        with patch.object(manager, "_baseline_for", return_value=self.trip()), \
+             patch.object(manager, "_ensure_daily_backup"), \
+             patch.object(manager, "_execute_batch", side_effect=lambda s, **k: [(None, 1, 42)] * len(s)) as batch:
+            manager.save_viagem(viagem)
+
+        batch.assert_called_once()
+        self.assertTrue(batch.call_args.kwargs["transaction"])
+        self.assertEqual(novo["id"], 42)
+        self.assertNotIn("_rev", viagem)
+
+    def test_gravar_sem_mudancas_nao_acessa_o_banco_nem_invalida_o_cache(self):
+        manager = self.manager()
+        viagem = self.trip(gastos=[self.gasto(1)], _rev=3)
+        manager._trip_cache[1] = (db_service.time.monotonic() + 60, {"id": 1})
+
+        with patch.object(manager, "_baseline_for", return_value=self.trip(gastos=[self.gasto(1)])), \
+             patch.object(manager, "_ensure_daily_backup"), \
+             patch.object(manager, "_execute_batch") as batch:
+            manager.save_viagem(viagem)
+
+        batch.assert_not_called()
+        self.assertIn(1, manager._trip_cache)
+        self.assertEqual(viagem["_rev"], 3)
+
+    def test_leitura_da_viagem_usa_lote_unico_e_cache(self):
+        manager = self.manager()
+        header = {
+            "id": 1, "destino": "Lisboa", "bandeira": "",
+            "data_ida": date(2026, 6, 10), "data_volta": date(2026, 6, 15),
+        }
+        results = [([header], 1, 0)] + [([], 0, 0)] * 7
+
+        with patch.object(manager, "_read_batch", return_value=results) as read:
+            first = manager.get_viagem(1)
+            second = manager.get_viagem(1)
+
+        read.assert_called_once()
+        self.assertEqual(len(read.call_args.args[0]), 8)
+        self.assertEqual(first, second)
+        self.assertEqual(first["data_ida"], "10/06/2026")
+        self.assertIn("_rev", first)
+
+    def test_base_da_comparacao_e_a_copia_que_o_leitor_recebeu(self):
+        manager = self.manager()
+        header = {
+            "id": 1, "destino": "Lisboa", "bandeira": "",
+            "data_ida": date(2026, 6, 10), "data_volta": date(2026, 6, 15),
+        }
+        with patch.object(manager, "_read_batch", return_value=[([header], 1, 0)] + [([], 0, 0)] * 7):
+            lida = manager.get_viagem(1)
+        manager._invalidate_cache(1)
+
+        with patch.object(manager, "_read_batch") as read:
+            base = manager._baseline_for(lida)
+
+        read.assert_not_called()
+        self.assertEqual(base["_rev"], lida["_rev"])
+
+    def test_lote_em_transacao_vai_ao_banco_uma_unica_vez(self):
+        manager = self.manager()
+        cursor = Mock(with_rows=False, rowcount=1, lastrowid=0)
+        cursor.execute.return_value = [cursor] * 4
+        manager.conn = Mock()
+        manager.conn.cursor.return_value = cursor
+
+        results = manager._execute_batch(
+            [("UPDATE a SET x = %s", (1,)), ("DELETE FROM b WHERE id = %s", (2,))], transaction=True
+        )
+
+        cursor.execute.assert_called_once()
+        sql, params = cursor.execute.call_args.args
+        self.assertTrue(sql.startswith("START TRANSACTION;"))
+        self.assertTrue(sql.endswith("COMMIT"))
+        self.assertEqual(params, (1, 2))
+        self.assertEqual(len(results), 2)
+
+    def test_lote_refaz_em_conexao_nova_quando_a_conexao_estava_indisponivel(self):
+        import mysql.connector
+
+        manager = self.manager()
+        dead_cursor = Mock()
+        dead_cursor.execute.side_effect = mysql.connector.errors.OperationalError("MySQL Connection not available.")
+        manager.conn = Mock()
+        manager.conn.cursor.return_value = dead_cursor
+        manager.mysql_error = None
+        alive_cursor = Mock(with_rows=False, rowcount=1, lastrowid=0)
+        alive_cursor.execute.return_value = [alive_cursor]
+        alive = Mock()
+        alive.cursor.return_value = alive_cursor
+
+        with patch("mysql.connector.connect", return_value=alive):
+            results = manager._execute_batch([("UPDATE a SET x = %s", (1,))])
+
+        self.assertEqual(len(results), 1)
+        self.assertIs(manager.conn, alive)
+
+    def test_lote_dentro_de_transacao_externa_nao_confirma_sozinho(self):
+        manager = self.manager()
+        manager._local.external_transaction = True
+        cursor = Mock(with_rows=False, rowcount=1, lastrowid=0)
+        cursor.execute.return_value = [cursor]
+        manager.conn = Mock()
+        manager.conn.cursor.return_value = cursor
+
+        manager._execute_batch([("UPDATE a SET x = %s", (1,))], transaction=True)
+
+        sql = cursor.execute.call_args.args[0]
+        self.assertNotIn("START TRANSACTION", sql)
+        self.assertNotIn("COMMIT", sql)
 
 
 class WebAppTests(unittest.TestCase):

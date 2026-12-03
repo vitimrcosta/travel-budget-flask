@@ -3,6 +3,7 @@ import hmac
 import json
 import os
 import secrets
+import time
 import unicodedata
 from datetime import date, datetime, timedelta, timezone, time as datetime_time
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
@@ -10,7 +11,7 @@ from math import ceil
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from flask import Flask, abort, flash, jsonify, make_response, redirect, render_template, request, send_file, session, url_for
+from flask import Flask, abort, flash, g, jsonify, make_response, redirect, render_template, request, send_file, session, url_for
 from flask_wtf.csrf import CSRFProtect
 from werkzeug.utils import secure_filename
 
@@ -22,6 +23,10 @@ from main import calcular_totais, data_esta_no_periodo, valores_pagamento_gasto
 from trip_flags import normalize_country_code
 
 PAYMENT_METHODS = ("Pix", "Cartão", "Dinheiro")
+try:
+    SLOW_REQUEST_SECONDS = float(os.getenv("SLOW_REQUEST_SECONDS", "2"))
+except ValueError:
+    SLOW_REQUEST_SECONDS = 2.0
 ACTIVITY_STATUSES = ("planejada", "reservada", "realizada", "cancelada")
 RESERVATION_TYPES = ("hospedagem", "transporte", "passeio", "restaurante", "outro")
 RESERVATION_STATUSES = ("pendente", "confirmada", "cancelada", "utilizada")
@@ -111,9 +116,29 @@ def require_shared_login():
 
 
 @app.before_request
+def start_request_timer():
+    g.request_started = time.perf_counter()
+    storage_manager.reset_request_stats()
+
+
+@app.before_request
 def keep_database_alive():
-    if request.endpoint not in {"static", "healthz", "pwa_manifest", "offline_page"}:
+    if request.endpoint not in {"static", "healthz", "pwa_manifest", "service_worker", "offline_page"}:
         storage_manager.ensure_connection()
+
+
+@app.after_request
+def log_slow_request(response):
+    started = g.get("request_started")
+    if started is not None and request.endpoint not in {"static", "healthz"}:
+        elapsed = time.perf_counter() - started
+        if elapsed >= SLOW_REQUEST_SECONDS:
+            db_seconds, db_trips = storage_manager.request_stats()
+            app.logger.warning(
+                "Requisição lenta: %s %s -> %s em %.2fs (banco: %.2fs em %d ida(s))",
+                request.method, request.path, response.status_code, elapsed, db_seconds, db_trips,
+            )
+    return response
 
 
 @app.get("/healthz")
@@ -127,6 +152,7 @@ def status():
     error = storage_manager.mysql_error
     return jsonify(
         mysql_connected=storage_manager.mysql_enabled,
+        mysql_batch_mode=storage_manager._multi_statements,
         mysql_error=type(error).__name__ if error else None,
         mysql_error_message=str(error)[:200] if error else None,
         require_mysql=os.getenv("REQUIRE_MYSQL", "").strip().lower() in {"1", "true", "yes"},
@@ -277,9 +303,8 @@ def format_payment_people(payments):
 @app.context_processor
 def add_template_context():
     daily_backups_disabled = os.getenv("DISABLE_DAILY_BACKUPS", "").strip().lower() in {"1", "true", "yes"}
-    storage_manager.ensure_connection()
     return {
-        "trips": [] if request.endpoint in {"login", "offline_page"} else storage_manager.list_viagem_resumos(),
+        "trips": [] if request.endpoint in {"login", "offline_page", "service_worker"} else storage_manager.list_viagem_resumos(),
         "selected_trip_id": session.get("selected_trip_id"),
         "mysql_available": storage_manager.mysql_enabled,
         "currency_codes": SUPPORTED_CURRENCIES,
@@ -1594,10 +1619,8 @@ def expense_form(trip_id, item_id=None):
             trip.setdefault("gastos", []).append(values)
         else:
             item.update(values)
-        expense_to_save = item if item is not None else values
-        saved_expense_id = storage_manager.save_expense(trip_id, expense_to_save)
-        saved_expense = expense_to_save
-        saved_expense["id"] = saved_expense_id
+        storage_manager.save_viagem(trip)
+        saved_expense = item if item is not None else values
         if uploads:
             try:
                 save_trip_attachments(trip, uploads, expense_id=saved_expense["id"])
@@ -1621,13 +1644,19 @@ def expense_form(trip_id, item_id=None):
 
 @app.post("/trips/<int:trip_id>/expenses/<int:item_id>/delete")
 def delete_expense(trip_id, item_id):
-    deleted, attachments = storage_manager.delete_expense(trip_id, item_id)
-    if not deleted:
+    trip = get_trip_or_404(trip_id)
+    expenses = trip.get("gastos", [])
+    expense = next((expense for expense in expenses if expense.get("id") == item_id), None)
+    if expense is None:
         abort(404)
-    for attachment in attachments:
+    removed_attachments = [attachment for attachment in trip.get("anexos", []) if attachment.get("gasto_id") == item_id]
+    trip["anexos"] = [attachment for attachment in trip.get("anexos", []) if attachment.get("gasto_id") != item_id]
+    trip["gastos"] = [expense for expense in expenses if expense.get("id") != item_id]
+    storage_manager.save_viagem(trip)
+    for attachment in removed_attachments:
         attachment_service.delete_attachment(attachment["nome_armazenado"])
     flash("Gasto removido.", "success")
-    return redirect(url_for(
+    target = url_for(
         "expenses_list",
         trip_id=trip_id,
         categoria=request.form.get("categoria", ""),
@@ -1636,7 +1665,10 @@ def delete_expense(trip_id, item_id):
         pago=request.form.get("pago", ""),
         busca=request.form.get("busca", ""),
         pagina=request.form.get("pagina", "1"),
-    ))
+    )
+    if request.headers.get("X-Requested-With") == "XMLHttpRequest":
+        return jsonify(redirect=target)
+    return redirect(target)
 
 
 @app.route("/trips/<int:trip_id>/activities/new", methods=["GET", "POST"])

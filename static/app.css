@@ -349,6 +349,9 @@ td { padding: 13px 8px; border-top: 1px solid var(--line); color: #626e65; font-
 .restore-progress-track { height: 7px; overflow: hidden; border-radius: 999px; background: #dde8df; }
 .restore-progress-track span { display: block; width: 38%; height: 100%; border-radius: inherit; background: var(--green); animation: restore-progress 1.1s ease-in-out infinite alternate; }
 @keyframes restore-progress { from { transform: translateX(-100%); } to { transform: translateX(265%); } }
+.page-progress { position: fixed; z-index: 120; top: 0; left: 0; right: 0; height: 3px; overflow: hidden; background: rgba(23, 72, 59, .12); pointer-events: none; }
+.page-progress[hidden] { display: none; }
+.page-progress span { display: block; width: 35%; height: 100%; background: var(--sun); animation: restore-progress 1.1s ease-in-out infinite alternate; }
 .people-manager { max-width: 720px; }
 .people-add-form { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: end; gap: 12px; }
 .people-add-form label { display: grid; gap: 7px; color: #58655c; font-size: 12px; font-weight: 700; }

@@ -1,8 +1,10 @@
+import functools
+import itertools
 import json
+import logging
 import os
 import threading
 import time
-from copy import deepcopy
 from copy import deepcopy
 from datetime import datetime
 from decimal import Decimal, ROUND_HALF_UP
@@ -14,6 +16,52 @@ import backup_service
 from trip_flags import normalize_country_code
 
 DATA_FILE = Path(__file__).with_name("viagem_data.json")
+logger = logging.getLogger("controle_viagem.db")
+
+
+def _env_float(name, default):
+    try:
+        return float(os.getenv(name, default))
+    except (TypeError, ValueError):
+        return float(default)
+
+
+# Cache em memória das viagens. Só é coerente com um único processo (render.yaml usa
+# --workers 1); alterações feitas direto no banco (DBeaver) aparecem após este tempo.
+CACHE_SECONDS = _env_float("TRIP_CACHE_SECONDS", 300)
+# Uma conexão que ficou parada por mais que isso é testada (ping) antes de ser usada.
+IDLE_PING_SECONDS = _env_float("DB_IDLE_PING_SECONDS", 90)
+SLOW_DB_SECONDS = _env_float("DB_SLOW_LOG_SECONDS", 1.0)
+
+
+def _log_if_slow(operation):
+    """Registra no log (visível no Render) operações de banco mais lentas que o limite."""
+
+    def decorator(function):
+        @functools.wraps(function)
+        def wrapper(self, *args, **kwargs):
+            started = time.perf_counter()
+            try:
+                return function(self, *args, **kwargs)
+            finally:
+                elapsed = time.perf_counter() - started
+                if elapsed >= SLOW_DB_SECONDS:
+                    logger.warning("Operação lenta no banco: %s levou %.2fs", operation, elapsed)
+
+        return wrapper
+
+    return decorator
+
+
+# (coleção dentro da viagem, tabela correspondente)
+TRIP_COLLECTIONS = (
+    ("pessoas", "participante"),
+    ("gastos", "gasto"),
+    ("atividades", "atividade"),
+    ("reservas", "reserva"),
+    ("planejamento", "planejamento_categoria"),
+    ("anexos", "anexo"),
+)
 
 
 class StorageManager:
@@ -32,8 +80,11 @@ class StorageManager:
         self._backup_suspended = False
         self._cache_lock = threading.Lock()
         self._trip_cache = {}
+        self._snapshots = {}
+        self._revisions = itertools.count(1)
         self._summary_cache = None
         self._summary_cache_expires = 0
+        self._multi_statements = False
         self.conn = None
         self.mysql_enabled = False
 
@@ -50,6 +101,7 @@ class StorageManager:
             self.conn = mysql.connector.connect(**DB_CONFIG)
             self.mysql_enabled = True
             self._create_tables()
+            self._multi_statements = self._probe_multi_statements()
         except Exception as exc:  # pragma: no cover - depende do ambiente local
             self.mysql_error = exc
             self.mysql_enabled = False
@@ -62,16 +114,33 @@ class StorageManager:
                 ) from exc
         self._ensure_daily_backup()
 
-    def _invalidate_cache(self, viagem_id=None):
+    # ------------------------------------------------------------------ cache
+    def _invalidate_cache(self, viagem_id=None, summary=True, forget=False):
         with self._cache_lock:
             if viagem_id is None:
                 self._trip_cache.clear()
             else:
                 self._trip_cache.pop(viagem_id, None)
-            self._summary_cache = None
-            self._summary_cache_expires = 0
+            if forget:
+                if viagem_id is None:
+                    self._snapshots.clear()
+                else:
+                    self._snapshots.pop(viagem_id, None)
+            if summary:
+                self._summary_cache = None
+                self._summary_cache_expires = 0
+
+    def _remember_snapshot(self, viagem_id, trip):
+        """Guarda a cópia exata entregue a quem leu a viagem (base do cálculo de diferenças)."""
+        with self._cache_lock:
+            snapshots = self._snapshots.setdefault(viagem_id, {})
+            snapshots[trip["_rev"]] = deepcopy(trip)
+            while len(snapshots) > 8:
+                snapshots.pop(next(iter(snapshots)))
 
     def _get_cached_trip(self, viagem_id):
+        if CACHE_SECONDS <= 0:
+            return None
         now = time.monotonic()
         with self._cache_lock:
             entry = self._trip_cache.get(viagem_id)
@@ -80,42 +149,192 @@ class StorageManager:
         return None
 
     def _set_cached_trip(self, viagem_id, trip):
-        with self._cache_lock:
-            self._trip_cache[viagem_id] = (time.monotonic() + 15, deepcopy(trip))
-
-    def ensure_connection(self):
-        """Mantém uma conexão viva sem testar o banco em toda requisição."""
-        if not self.mysql_enabled:
+        if CACHE_SECONDS <= 0:
             return
+        with self._cache_lock:
+            self._trip_cache[viagem_id] = (time.monotonic() + CACHE_SECONDS, deepcopy(trip))
+
+    # ------------------------------------------------------------- conexão
+    def _connect(self):
+        import mysql.connector
+
+        self.conn = mysql.connector.connect(**DB_CONFIG)
+        self.mysql_error = None
+        self._local.last_used = time.monotonic()
+
+    def _reset_connection(self):
         conn = self.conn
-        last_ping = getattr(self._local, "last_ping", 0)
-        now = time.monotonic()
-        if conn is not None and now - last_ping < 30:
-            try:
-                if conn.is_connected():
-                    return
-            except AttributeError:
-                pass
-        try:
-            if conn is not None:
-                conn.ping(reconnect=True, attempts=2, delay=1)
-                if conn.is_connected():
-                    self._local.last_ping = now
-                    return
-        except Exception:
+        self.conn = None
+        if conn is not None:
             try:
                 conn.close()
             except Exception:
                 pass
-        try:
-            import mysql.connector
 
-            self.conn = mysql.connector.connect(**DB_CONFIG)
-            self.mysql_error = None
-            self._local.last_ping = time.monotonic()
+    def ensure_connection(self):
+        """Garante uma conexão utilizável sem ir à rede em toda requisição.
+
+        O teste de vida (ping) só acontece depois de um intervalo ocioso, que é quando o
+        TiDB costuma derrubar conexões. Em uso contínuo nenhuma ida ao banco é gasta aqui.
+        """
+        if not self.mysql_enabled:
+            return
+        conn = self.conn
+        now = time.monotonic()
+        if conn is not None and now - getattr(self._local, "last_used", 0) < IDLE_PING_SECONDS:
+            self._local.last_used = now
+            return
+        try:
+            if conn is not None:
+                conn.ping(reconnect=True, attempts=2, delay=1)
+                self._local.last_used = now
+                return
+        except Exception:
+            self._reset_connection()
+        try:
+            self._connect()
         except Exception as exc:  # pragma: no cover - depende da rede
             self.conn = None
             self.mysql_error = exc
+
+    def _cursor(self, **kwargs):
+        if self.conn is None:
+            self.ensure_connection()
+        if self.conn is None:
+            raise RuntimeError("Não foi possível estabelecer conexão com o banco de dados.")
+        self._local.last_used = time.monotonic()
+        return self.conn.cursor(**kwargs)
+
+    # --------------------------------------------------- execução em lote
+    def request_stats(self):
+        """(segundos no banco, idas ao banco) acumulados na requisição atual."""
+        return getattr(self._local, "db_seconds", 0.0), getattr(self._local, "db_trips", 0)
+
+    def reset_request_stats(self):
+        self._local.db_seconds = 0.0
+        self._local.db_trips = 0
+
+    def _probe_multi_statements(self):
+        cursor = None
+        try:
+            cursor = self.conn.cursor()
+            results = 0
+            for _ in cursor.execute("SELECT 1; SELECT 2", multi=True):
+                if cursor.with_rows:
+                    cursor.fetchall()
+                    results += 1
+            return results == 2
+        except Exception:
+            self._reset_connection()
+            try:
+                self._connect()
+            except Exception:  # pragma: no cover - depende da rede
+                pass
+            return False
+        finally:
+            if cursor is not None:
+                try:
+                    cursor.close()
+                except Exception:
+                    pass
+
+    def _execute_batch(self, statements, dictionary=False, transaction=False, retry=True):
+        """Executa várias instruções SQL numa única ida ao banco.
+
+        `statements` é uma lista de (sql, parâmetros). Retorna, para cada instrução,
+        (linhas | None, linhas afetadas, último id gerado). Com `transaction=True` tudo
+        é confirmado junto (ou desfeito se algo falhar), salvo se uma transação externa
+        já estiver aberta (restauração de backup).
+        """
+        if not statements:
+            return []
+        use_transaction = transaction and not getattr(self._local, "external_transaction", False)
+        started = time.perf_counter()
+        cursor = self._cursor(dictionary=dictionary)
+        try:
+            if self._multi_statements:
+                results = self._execute_multi(cursor, statements, use_transaction)
+            else:
+                results = self._execute_sequential(cursor, statements, use_transaction)
+        except Exception as exc:
+            if self._is_connection_error(exc):
+                self._reset_connection()
+                # "Conexão indisponível" significa que nada chegou a ser enviado: é seguro refazer.
+                if retry and "not available" in str(exc).lower():
+                    self.ensure_connection()
+                    return self._execute_batch(statements, dictionary, transaction, retry=False)
+            raise
+        finally:
+            try:
+                cursor.close()
+            except Exception:
+                pass
+            self._local.db_seconds = getattr(self._local, "db_seconds", 0.0) + time.perf_counter() - started
+            self._local.db_trips = getattr(self._local, "db_trips", 0) + 1
+        return results
+
+    def _execute_multi(self, cursor, statements, use_transaction):
+        parts = [sql for sql, _ in statements]
+        params = [value for _, values in statements for value in values]
+        if use_transaction:
+            parts = ["START TRANSACTION", *parts, "COMMIT"]
+        results = []
+        try:
+            for _ in cursor.execute(";\n".join(parts), tuple(params), multi=True):
+                rows = cursor.fetchall() if cursor.with_rows else None
+                results.append((rows, cursor.rowcount, cursor.lastrowid))
+        except Exception:
+            if use_transaction:
+                self._rollback_quietly()
+            raise
+        if use_transaction:
+            results = results[1:-1]
+        if len(results) != len(statements):
+            if use_transaction:
+                self._rollback_quietly()
+            raise RuntimeError("O banco devolveu uma resposta incompleta ao executar o lote de instruções.")
+        return results
+
+    def _execute_sequential(self, cursor, statements, use_transaction):
+        results = []
+        try:
+            if use_transaction:
+                self.conn.start_transaction()
+            for sql, values in statements:
+                cursor.execute(sql, values)
+                rows = cursor.fetchall() if cursor.with_rows else None
+                results.append((rows, cursor.rowcount, cursor.lastrowid))
+            if use_transaction:
+                self.conn.commit()
+        except Exception:
+            if use_transaction:
+                self._rollback_quietly()
+            raise
+        return results
+
+    def _rollback_quietly(self):
+        try:
+            self.conn.rollback()
+        except Exception:
+            self._reset_connection()
+
+    @staticmethod
+    def _is_connection_error(exc):
+        import mysql.connector
+
+        return isinstance(exc, (mysql.connector.errors.InterfaceError, mysql.connector.errors.OperationalError)) or (
+            getattr(exc, "errno", None) in {2006, 2013, 2055, 2003}
+        )
+
+    def _read_batch(self, statements):
+        """Leitura em lote que se recupera sozinha de uma conexão derrubada."""
+        try:
+            return self._execute_batch(statements, dictionary=True)
+        except Exception as exc:
+            if not self._is_connection_error(exc):
+                raise
+            self.ensure_connection()
+            return self._execute_batch(statements, dictionary=True)
 
     def _ensure_daily_backup(self):
         if self._backup_suspended or os.getenv("DISABLE_DAILY_BACKUPS", "").strip().lower() in {"1", "true", "yes"}:
@@ -523,17 +742,15 @@ class StorageManager:
         return viagens
 
     def list_viagens(self):
-        if not self.mysql_enabled or not self.conn:
+        if not self.mysql_enabled:
             return self._json_viagens()
 
-        cursor = self.conn.cursor()
-        cursor.execute("SELECT id FROM viagem ORDER BY data_ida DESC, id DESC")
-        viagem_ids = [row[0] for row in cursor.fetchall()]
-        cursor.close()
-        return [self.get_viagem(viagem_id) for viagem_id in viagem_ids]
+        rows = self._read_batch([("SELECT id FROM viagem ORDER BY data_ida DESC, id DESC", ())])[0][0]
+        return [self.get_viagem(row["id"]) for row in rows]
 
+    @_log_if_slow("list_viagem_resumos")
     def list_viagem_resumos(self):
-        if not self.mysql_enabled or not self.conn:
+        if not self.mysql_enabled:
             return [
                 {
                     "id": viagem["id"],
@@ -547,28 +764,13 @@ class StorageManager:
 
         now = time.monotonic()
         with self._cache_lock:
-            if self._summary_cache is not None and self._summary_cache_expires > now:
+            if CACHE_SECONDS > 0 and self._summary_cache is not None and self._summary_cache_expires > now:
                 return deepcopy(self._summary_cache)
 
-        import mysql.connector
-        for attempt in range(2):
-            try:
-                cursor = self.conn.cursor(dictionary=True)
-                cursor.execute(
-                    """
-                    SELECT id, destino, bandeira, data_ida, data_volta
-                    FROM viagem
-                    ORDER BY data_ida DESC, id DESC
-                    """
-                )
-                rows = cursor.fetchall()
-                cursor.close()
-                break
-            except mysql.connector.Error:
-                if attempt == 0:
-                    self.ensure_connection()
-                    continue
-                raise
+        rows = self._read_batch([(
+            "SELECT id, destino, bandeira, data_ida, data_volta FROM viagem ORDER BY data_ida DESC, id DESC",
+            (),
+        )])[0][0]
         result = [
             {
                 "id": row["id"],
@@ -581,73 +783,80 @@ class StorageManager:
         ]
         with self._cache_lock:
             self._summary_cache = deepcopy(result)
-            self._summary_cache_expires = time.monotonic() + 15
+            self._summary_cache_expires = time.monotonic() + CACHE_SECONDS
         return result
 
     def get_viagem(self, viagem_id=None):
-        if not self.mysql_enabled or not self.conn:
+        if not self.mysql_enabled:
             viagens = self._json_viagens()
             if viagem_id is not None:
                 return next((v for v in viagens if v.get("id") == viagem_id), None)
             return viagens[-1] if viagens else None
 
-        self.ensure_connection()
-        if not self.conn:
-            return None
-
-        if viagem_id is not None:
-            cached = self._get_cached_trip(viagem_id)
-            if cached is not None:
-                return cached
-
-        cursor = self.conn.cursor(dictionary=True)
         if viagem_id is None:
-            cursor.execute("SELECT * FROM viagem ORDER BY id DESC LIMIT 1")
-        else:
-            cursor.execute("SELECT * FROM viagem WHERE id = %s", (viagem_id,))
-        viagem = cursor.fetchone()
+            rows = self._read_batch([("SELECT id FROM viagem ORDER BY id DESC LIMIT 1", ())])[0][0]
+            if not rows:
+                return None
+            viagem_id = rows[0]["id"]
 
-        if not viagem:
-            cursor.close()
+        cached = self._get_cached_trip(viagem_id)
+        if cached is not None:
+            return cached
+        return self._fetch_trip(viagem_id)
+
+    @_log_if_slow("get_viagem")
+    def _fetch_trip(self, viagem_id):
+        """Lê a viagem completa com uma única ida ao banco (8 consultas em lote)."""
+        results = self._read_batch(self._trip_queries(viagem_id))
+        return self._publish_trip(viagem_id, self._build_trip(viagem_id, results))
+
+    @staticmethod
+    def _trip_queries(viagem_id):
+        params = (viagem_id,)
+        return [
+            ("SELECT * FROM viagem WHERE id = %s", params),
+            ("SELECT * FROM gasto WHERE viagem_id = %s ORDER BY id", params),
+            (
+                "SELECT * FROM atividade WHERE viagem_id = %s "
+                "ORDER BY data_atividade, (horario IS NULL), horario, id",
+                params,
+            ),
+            ("SELECT * FROM reserva WHERE viagem_id = %s ORDER BY data_inicio, id", params),
+            ("SELECT id, nome FROM participante WHERE viagem_id = %s ORDER BY nome, id", params),
+            (
+                "SELECT id, gasto_id, participante_id, valor_brl, forma_pagamento "
+                "FROM pagamento_gasto WHERE viagem_id = %s ORDER BY id",
+                params,
+            ),
+            (
+                "SELECT id, gasto_id, atividade_id, nome_original, nome_armazenado, mime_type, "
+                "tamanho_bytes, is_capa FROM anexo WHERE viagem_id = %s ORDER BY id",
+                params,
+            ),
+            ("SELECT * FROM planejamento_categoria WHERE viagem_id = %s ORDER BY categoria", params),
+        ]
+
+    def _publish_trip(self, viagem_id, result):
+        """Dá uma versão (`_rev`) à viagem lida e a registra no cache e nos snapshots."""
+        if result is None:
             return None
+        result["_rev"] = next(self._revisions)
+        self._remember_snapshot(viagem_id, result)
+        self._set_cached_trip(viagem_id, result)
+        return result
 
-        viagem_id = viagem["id"]
-        cursor.execute(
-            "SELECT * FROM gasto WHERE viagem_id = %s ORDER BY id",
-            (viagem_id,),
+    def _build_trip(self, viagem_id, results):
+        """Monta o dicionário da viagem a partir do resultado das consultas de `_trip_queries`."""
+        viagem_rows, gastos, atividades, reservas, pessoas, pagamentos, anexos, planejamento = (
+            rows or [] for rows, _, _ in results
         )
-        gastos = cursor.fetchall() or []
-
-        cursor.execute(
-            "SELECT * FROM atividade WHERE viagem_id = %s ORDER BY data_atividade, (horario IS NULL), horario, id",
-            (viagem_id,),
-        )
-        atividades = cursor.fetchall() or []
-
-        cursor.execute(
-            "SELECT * FROM reserva WHERE viagem_id = %s ORDER BY data_inicio, id",
-            (viagem_id,),
-        )
-        reservas = cursor.fetchall() or []
-
-        cursor.execute(
-            "SELECT id, nome FROM participante WHERE viagem_id = %s ORDER BY nome, id",
-            (viagem_id,),
-        )
-        pessoas = cursor.fetchall() or []
+        if not viagem_rows:
+            return None
+        viagem = viagem_rows[0]
         nomes_por_pessoa = {person["id"]: person["nome"] for person in pessoas}
 
-        cursor.execute(
-            """
-            SELECT id, gasto_id, participante_id, valor_brl, forma_pagamento
-            FROM pagamento_gasto
-            WHERE viagem_id = %s
-            ORDER BY id
-            """,
-            (viagem_id,),
-        )
         pagamentos_por_gasto = {}
-        for payment in cursor.fetchall() or []:
+        for payment in pagamentos:
             pagamentos_por_gasto.setdefault(payment["gasto_id"], []).append({
                 "id": payment["id"],
                 "participante_id": payment["participante_id"],
@@ -655,25 +864,6 @@ class StorageManager:
                 "valor_brl": float(payment["valor_brl"]),
                 "forma_pagamento": payment["forma_pagamento"] or "",
             })
-
-        cursor.execute(
-            """
-            SELECT id, gasto_id, atividade_id, nome_original, nome_armazenado, mime_type, tamanho_bytes, is_capa
-            FROM anexo
-            WHERE viagem_id = %s
-            ORDER BY id
-            """,
-            (viagem_id,),
-        )
-        anexos = cursor.fetchall() or []
-
-        cursor.execute(
-            "SELECT * FROM planejamento_categoria WHERE viagem_id = %s ORDER BY categoria",
-            (viagem_id,),
-        )
-        planejamento = cursor.fetchall() or []
-
-        cursor.close()
 
         result = {
             "id": viagem_id,
@@ -743,162 +933,314 @@ class StorageManager:
             ],
             "anexos": [dict(anexo) for anexo in anexos],
         }
-        self._set_cached_trip(viagem_id, result)
         return result
 
     def _convert_to_brl(self, valor_original, cotacao):
         converted = Decimal(str(valor_original)) * Decimal(str(cotacao))
         return float(converted.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
 
-    def save_expense(self, viagem_id, expense):
-        if not self.mysql_enabled or not self.conn:
-            dados = self._read_json()
-            viagens = dados.get("viagens", [])
-            trip = next((item for item in viagens if item.get("id") == viagem_id), None)
-            if trip is None:
-                trip = next((item for item in dados.get("viagens", []) if item.get("id") == viagem_id), None)
-            if trip is not None:
-                expenses = trip.setdefault("gastos", [])
-                expense_id = expense.get("id")
-                if expense_id:
-                    for index, existing in enumerate(expenses):
-                        if existing.get("id") == expense_id:
-                            expenses[index] = deepcopy(expense)
-                            break
-                    else:
-                        expenses.append(deepcopy(expense))
-                else:
-                    expense_id = max((int(item.get("id", 0)) for item in expenses), default=0) + 1
-                    expense["id"] = expense_id
-                    expenses.append(deepcopy(expense))
-                dados.pop("viagem", None)
-                dados["viagens"] = viagens
-                self._write_json(dados)
-                self._invalidate_cache(viagem_id)
-                return expense_id
-            raise RuntimeError("Viagem não encontrada no armazenamento local.")
-
-        self.ensure_connection()
-        if not self.conn:
-            raise RuntimeError("Não foi possível estabelecer conexão com o banco de dados.")
-
-        cursor = self.conn.cursor()
-        expense_id = expense.get("id")
-        values = (
-            self._format_date_to_db(expense["data_gasto"]),
-            expense["descricao"],
-            expense["categoria"],
-            expense["moeda"],
-            float(expense["valor_original"]),
-            float(expense["cotacao"]),
-            expense.get("forma_pagamento") or None,
-            expense.get("observacao") or None,
-            bool(expense.get("pago", False)),
-        )
-        if expense_id:
-            cursor.execute(
-                """
-                UPDATE gasto
-                SET data_gasto = %s, descricao = %s, categoria = %s, moeda = %s,
-                    valor_original = %s, cotacao = %s, forma_pagamento = %s,
-                    observacao = %s, pago = %s
-                WHERE id = %s AND viagem_id = %s
-                """,
-                (*values, expense_id, viagem_id),
+    def _item_spec(self, table):
+        """Colunas gravadas e função que extrai, de um item, os valores dessas colunas."""
+        if table == "gasto":
+            columns = (
+                "data_gasto",
+                "descricao",
+                "categoria",
+                "moeda",
+                "valor_original",
+                "cotacao",
+                "forma_pagamento",
+                "observacao",
+                "pago",
             )
+            values_for = lambda item: (
+                self._format_date_to_db(item["data_gasto"]),
+                item["descricao"],
+                item["categoria"],
+                item["moeda"],
+                float(item["valor_original"]),
+                float(item["cotacao"]),
+                item.get("forma_pagamento") or None,
+                item.get("observacao") or None,
+                bool(item.get("pago", False)),
+            )
+        elif table == "atividade":
+            columns = ("nome", "data_atividade", "horario", "local", "custo_estimado", "observacao", "situacao")
+            values_for = lambda item: (
+                item.get("nome", "Sem nome"),
+                self._format_date_to_db(item.get("data", "Não informada")),
+                item.get("horario") or None,
+                item.get("local") or None,
+                float(item["custo_estimado"]) if item.get("custo_estimado") not in (None, "") else None,
+                item.get("observacao") or None,
+                item.get("situacao") or "planejada",
+            )
+        elif table == "reserva":
+            columns = (
+                "tipo", "fornecedor", "codigo_confirmacao", "data_inicio", "horario_checkin",
+                "data_fim", "horario_checkout", "local", "prazo_cancelamento", "situacao", "observacao",
+            )
+            values_for = lambda item: (
+                item["tipo"],
+                item["fornecedor"],
+                item.get("codigo_confirmacao") or None,
+                self._format_date_to_db(item["data_inicio"]),
+                item.get("horario_checkin") or None,
+                self._format_date_to_db(item["data_fim"]),
+                item.get("horario_checkout") or None,
+                item.get("local") or None,
+                self._format_date_to_db(item["prazo_cancelamento"]) if item.get("prazo_cancelamento") else None,
+                item.get("situacao") or "pendente",
+                item.get("observacao") or None,
+            )
+        elif table == "planejamento_categoria":
+            columns = ("categoria", "valor_previsto", "finalizada")
+            values_for = lambda item: (
+                item["categoria"],
+                float(item.get("valor_previsto", 0.0)),
+                bool(item.get("finalizada", False)),
+            )
+        elif table == "participante":
+            columns = ("nome",)
+            values_for = lambda item: (item["nome"],)
         else:
-            cursor.execute(
-                """
-                INSERT INTO gasto
-                    (viagem_id, data_gasto, descricao, categoria, moeda,
-                     valor_original, cotacao, forma_pagamento, observacao, pago)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-                """,
-                (viagem_id, *values),
+            columns = (
+                "gasto_id",
+                "atividade_id",
+                "nome_original",
+                "nome_armazenado",
+                "mime_type",
+                "tamanho_bytes",
+                "is_capa",
             )
-            expense_id = cursor.lastrowid
-            expense["id"] = expense_id
-
-        cursor.execute(
-            "DELETE FROM pagamento_gasto WHERE viagem_id = %s AND gasto_id = %s",
-            (viagem_id, expense_id),
-        )
-        for payment in expense.get("pagamentos", []):
-            cursor.execute(
-                """
-                INSERT INTO pagamento_gasto
-                    (viagem_id, gasto_id, participante_id, valor_brl, forma_pagamento)
-                VALUES (%s, %s, %s, %s, %s)
-                """,
-                (
-                    viagem_id,
-                    expense_id,
-                    payment.get("participante_id") or None,
-                    float(payment["valor_brl"]),
-                    payment.get("forma_pagamento") or None,
-                ),
+            values_for = lambda item: (
+                item.get("gasto_id"),
+                item.get("atividade_id"),
+                item.get("nome_original"),
+                item.get("nome_armazenado"),
+                item.get("mime_type"),
+                item.get("tamanho_bytes"),
+                bool(item.get("is_capa")),
             )
-        self.conn.commit()
-        cursor.close()
-        self._invalidate_cache(viagem_id)
-        return expense_id
+        return columns, values_for
 
-    def delete_expense(self, viagem_id, expense_id):
-        if not self.mysql_enabled or not self.conn:
-            dados = self._read_json()
-            viagens = dados.get("viagens", [])
-            trip = next((item for item in viagens if item.get("id") == viagem_id), None)
-            if trip is None:
-                return False, []
-            expenses = trip.get("gastos", [])
-            expense = next((item for item in expenses if item.get("id") == expense_id), None)
-            if expense is None:
-                return False, []
-            attachments = [
-                attachment for attachment in trip.get("anexos", [])
-                if attachment.get("gasto_id") == expense_id
+    def _diff_collection(self, table, new_items, old_items):
+        """Compara os itens atuais com o estado conhecido do banco.
+
+        Devolve um dicionário com o que precisa ser atualizado, inserido ou removido;
+        itens inalterados não geram nenhuma instrução.
+        """
+        columns, values_for = self._item_spec(table)
+        old_by_id = {item["id"]: item for item in old_items if item.get("id") is not None}
+        old_by_category = (
+            {str(item["categoria"]).casefold(): item for item in old_items}
+            if table == "planejamento_categoria"
+            else {}
+        )
+        retained, updates, inserts = [], [], []
+        retained_ids = set()
+        for item in new_items:
+            old = old_by_id.get(item.get("id"))
+            if old is None and old_by_category:
+                # Categorias já foram identificadas apenas pelo nome; reaproveita a linha existente.
+                old = old_by_category.get(str(item.get("categoria", "")).casefold())
+                if old is not None and old["id"] not in retained_ids:
+                    item["id"] = old["id"]
+                else:
+                    old = None
+            if old is None or old["id"] in retained_ids:
+                inserts.append(item)
+                continue
+            retained_ids.add(old["id"])
+            retained.append(item)
+            values = values_for(item)
+            if values != values_for(old):
+                updates.append((old["id"], values))
+        deleted = [item_id for item_id in old_by_id if item_id not in retained_ids]
+        return {
+            "columns": columns,
+            "values_for": values_for,
+            "retained": retained,
+            "updates": updates,
+            "inserts": inserts,
+            "deleted": deleted,
+        }
+
+    @staticmethod
+    def _payment_signature(payments):
+        """Forma comparável (sem ids de linha, independente da ordem) dos pagamentos de um gasto."""
+        return sorted((key, valor, forma or "") for key, valor, forma in payments)
+
+    def _plan_payments(self, expense, ids_by_name, valid_ids, new_by_name):
+        """Resolve os pagadores de um gasto em (referência SQL, parâmetros, valor, forma).
+
+        Valida que cada pagador pertence à viagem. Pagadores identificados só pelo nome e
+        ainda não gravados usam a variável de sessão `@p<n>` definida no próprio lote.
+        """
+        rows = []
+        for payment in expense.get("pagamentos") or []:
+            participant_id = payment.get("participante_id") or None
+            name = (payment.get("participante_nome") or "").strip()
+            if participant_id is None and name:
+                key = name.casefold()
+                if key in ids_by_name:
+                    participant_id = ids_by_name[key]
+                elif key in new_by_name:
+                    rows.append((
+                        ("new", new_by_name[key]),
+                        f"@p{new_by_name[key]}",
+                        (),
+                        float(payment["valor_brl"]),
+                        payment.get("forma_pagamento") or None,
+                    ))
+                    continue
+                else:
+                    raise ValueError(f"O pagador {name} não pertence a esta viagem.")
+            if participant_id is not None and participant_id not in valid_ids:
+                raise ValueError("O pagador não pertence a esta viagem.")
+            rows.append((
+                ("id", participant_id or 0),
+                "%s" if participant_id is not None else "NULL",
+                (participant_id,) if participant_id is not None else (),
+                float(payment["valor_brl"]),
+                payment.get("forma_pagamento") or None,
+            ))
+        return rows
+
+    def _plan_trip_changes(self, viagem, baseline, header, created):
+        """Monta as instruções SQL mínimas para levar o banco ao estado de `viagem`.
+
+        Retorna (instruções, [(posição da instrução, item inserido)], cabeçalho mudou).
+        Todas as validações acontecem aqui, antes de qualquer gravação.
+        """
+        viagem_id = viagem["id"]
+        plans = {
+            table: self._diff_collection(table, viagem.get(collection) or [], baseline.get(collection) or [])
+            for collection, table in TRIP_COLLECTIONS
+        }
+        people, expenses, activities = plans["participante"], plans["gasto"], plans["atividade"]
+
+        ids_by_name = {str(person["nome"]).casefold(): person["id"] for person in people["retained"]}
+        valid_people_ids = set(ids_by_name.values())
+        new_by_name = {str(person["nome"]).casefold(): index for index, person in enumerate(people["inserts"])}
+        valid_expense_ids = {item["id"] for item in expenses["retained"]}
+        valid_activity_ids = {item["id"] for item in activities["retained"]}
+
+        for attachment in plans["anexo"]["retained"] + plans["anexo"]["inserts"]:
+            expense_id = attachment.get("gasto_id")
+            activity_id = attachment.get("atividade_id")
+            if expense_id is not None and activity_id is not None:
+                raise ValueError("Um anexo não pode pertencer a um gasto e a uma atividade ao mesmo tempo.")
+            if expense_id is not None and expense_id not in valid_expense_ids:
+                raise ValueError("O gasto do anexo não pertence a esta viagem.")
+            if activity_id is not None and activity_id not in valid_activity_ids:
+                raise ValueError("A atividade do anexo não pertence a esta viagem.")
+
+        old_expenses = {item["id"]: item for item in baseline.get("gastos") or [] if item.get("id") is not None}
+        payment_plans = []  # (gasto retido ou novo, índice do novo, pagamentos, havia pagamentos no banco)
+        for expense in expenses["retained"]:
+            rows = self._plan_payments(expense, ids_by_name, valid_people_ids, new_by_name)
+            old_rows = [
+                (("id", payment.get("participante_id") or 0), float(payment["valor_brl"]), payment.get("forma_pagamento") or None)
+                for payment in old_expenses[expense["id"]].get("pagamentos") or []
             ]
-            trip["gastos"] = [item for item in expenses if item.get("id") != expense_id]
-            trip["anexos"] = [
-                attachment for attachment in trip.get("anexos", [])
-                if attachment.get("gasto_id") != expense_id
-            ]
-            dados.pop("viagem", None)
-            dados["viagens"] = viagens
-            self._write_json(dados)
-            self._invalidate_cache(viagem_id)
-            return True, attachments
+            new_rows = [(key, valor, forma) for key, _, _, valor, forma in rows]
+            if self._payment_signature(new_rows) != self._payment_signature(old_rows):
+                payment_plans.append((expense, None, rows, bool(old_rows)))
+        for index, expense in enumerate(expenses["inserts"]):
+            rows = self._plan_payments(expense, ids_by_name, valid_people_ids, new_by_name)
+            if rows:
+                payment_plans.append((expense, index, rows, False))
 
-        self.ensure_connection()
-        if not self.conn:
-            raise RuntimeError("Não foi possível estabelecer conexão com o banco de dados.")
+        statements = []
+        inserts = []
 
-        cursor = self.conn.cursor(dictionary=True)
-        cursor.execute(
-            "SELECT id, nome_armazenado FROM anexo WHERE viagem_id = %s AND gasto_id = %s",
-            (viagem_id, expense_id),
-        )
-        attachments = cursor.fetchall() or []
-        cursor.execute(
-            "DELETE FROM pagamento_gasto WHERE viagem_id = %s AND gasto_id = %s",
-            (viagem_id, expense_id),
-        )
-        cursor.execute(
-            "DELETE FROM anexo WHERE viagem_id = %s AND gasto_id = %s",
-            (viagem_id, expense_id),
-        )
-        cursor.execute(
-            "DELETE FROM gasto WHERE viagem_id = %s AND id = %s",
-            (viagem_id, expense_id),
-        )
-        deleted = cursor.rowcount > 0
-        self.conn.commit()
-        cursor.close()
-        self._invalidate_cache(viagem_id)
-        return deleted, attachments
+        def add_delete(table, ids):
+            if ids:
+                placeholders = ", ".join(["%s"] * len(ids))
+                statements.append((
+                    f"DELETE FROM {table} WHERE viagem_id = %s AND id IN ({placeholders})",
+                    (viagem_id, *ids),
+                ))
 
+        # 1) Remoções primeiro: liberam nomes únicos que um item novo possa reutilizar.
+        add_delete("anexo", plans["anexo"]["deleted"])
+        removed_with_payments = [
+            item_id for item_id in expenses["deleted"] if old_expenses[item_id].get("pagamentos")
+        ]
+        if removed_with_payments:
+            placeholders = ", ".join(["%s"] * len(removed_with_payments))
+            statements.append((
+                f"DELETE FROM pagamento_gasto WHERE viagem_id = %s AND gasto_id IN ({placeholders})",
+                (viagem_id, *removed_with_payments),
+            ))
+        for table in ("gasto", "atividade", "reserva", "planejamento_categoria", "participante"):
+            add_delete(table, plans[table]["deleted"])
+
+        # 2) Cabeçalho da viagem.
+        old_header = (
+            baseline.get("destino"),
+            baseline.get("bandeira") or None,
+            self._format_date_to_db(baseline.get("data_ida")),
+            self._format_date_to_db(baseline.get("data_volta")),
+        ) if baseline else None
+        header_changed = created or header != old_header
+        if header_changed and not created:
+            statements.append((
+                "UPDATE viagem SET destino = %s, bandeira = %s, data_ida = %s, data_volta = %s WHERE id = %s",
+                (*header, viagem_id),
+            ))
+
+        # 3) Atualizações dos itens alterados.
+        for table in ("anexo", "gasto", "atividade", "reserva", "planejamento_categoria", "participante"):
+            plan = plans[table]
+            assignments = ", ".join(f"{column} = %s" for column in plan["columns"])
+            for item_id, values in plan["updates"]:
+                statements.append((
+                    f"UPDATE {table} SET {assignments} WHERE id = %s AND viagem_id = %s",
+                    (*values, item_id, viagem_id),
+                ))
+
+        # 4) Inserções. O id gerado é lido do resultado de cada instrução e, quando outros
+        #    registros dependem dele (pagadores e pagamentos), guardado numa variável de sessão.
+        gasto_vars = {index for _, index, rows, _ in payment_plans if index is not None and rows}
+        for table in ("participante", "gasto", "atividade", "reserva", "planejamento_categoria", "anexo"):
+            plan = plans[table]
+            column_sql = ", ".join(("viagem_id", *plan["columns"]))
+            placeholders = ", ".join(["%s"] * (len(plan["columns"]) + 1))
+            for index, item in enumerate(plan["inserts"]):
+                inserts.append((len(statements), item))
+                statements.append((
+                    f"INSERT INTO {table} ({column_sql}) VALUES ({placeholders})",
+                    (viagem_id, *plan["values_for"](item)),
+                ))
+                if table == "participante":
+                    statements.append((f"SET @p{index} = LAST_INSERT_ID()", ()))
+                elif table == "gasto" and index in gasto_vars:
+                    statements.append((f"SET @g{index} = LAST_INSERT_ID()", ()))
+
+        # 5) Pagamentos (depois das inserções, pois podem referenciar ids recém-criados).
+        for expense, new_index, rows, had_rows in payment_plans:
+            if new_index is None:
+                gasto_sql, gasto_params = "%s", (expense["id"],)
+                if had_rows:
+                    statements.append((
+                        "DELETE FROM pagamento_gasto WHERE viagem_id = %s AND gasto_id = %s",
+                        (viagem_id, expense["id"]),
+                    ))
+            else:
+                gasto_sql, gasto_params = f"@g{new_index}", ()
+            for _, participant_sql, participant_params, amount, method in rows:
+                statements.append((
+                    "INSERT INTO pagamento_gasto (viagem_id, gasto_id, participante_id, valor_brl, forma_pagamento) "
+                    f"VALUES (%s, {gasto_sql}, {participant_sql}, %s, %s)",
+                    (viagem_id, *gasto_params, *participant_params, amount, method),
+                ))
+        return statements, inserts, header_changed
+
+    @_log_if_slow("save_viagem")
     def save_viagem(self, viagem):
-        if not self.mysql_enabled or not self.conn:
+        if not self.mysql_enabled:
             dados = self._read_json()
             viagens = self._json_viagens()
             self._ensure_daily_backup()
@@ -926,180 +1268,74 @@ class StorageManager:
             self._invalidate_cache(viagem.get("id"))
             return
 
-        self.ensure_connection()
-        if not self.conn:
-            raise RuntimeError("Não foi possível estabelecer conexão com o banco de dados.")
-
         self._ensure_daily_backup()
-        cursor = self.conn.cursor()
         viagem_id = viagem.get("id")
+        created = viagem_id is None
+        header = (
+            viagem["destino"],
+            viagem.get("bandeira") or None,
+            self._format_date_to_db(viagem["data_ida"]),
+            self._format_date_to_db(viagem["data_volta"]),
+        )
+        baseline = {}
+        if not created:
+            baseline = self._baseline_for(viagem)
+            if baseline is None:
+                raise LookupError("A viagem não foi encontrada no banco de dados.")
 
-        if viagem_id is None:
-            cursor.execute(
-                """
-                INSERT INTO viagem (destino, bandeira, data_ida, data_volta)
-                VALUES (%s, %s, %s, %s)
-                """,
-                (
-                    viagem["destino"],
-                    viagem.get("bandeira") or None,
-                    self._format_date_to_db(viagem["data_ida"]),
-                    self._format_date_to_db(viagem["data_volta"]),
-                ),
-            )
-            viagem_id = cursor.lastrowid
-        else:
-            cursor.execute(
-                """
-                UPDATE viagem
-                SET destino = %s,
-                    bandeira = %s,
-                    data_ida = %s,
-                    data_volta = %s
-                WHERE id = %s
-                """,
-                (
-                    viagem["destino"],
-                    viagem.get("bandeira") or None,
-                    self._format_date_to_db(viagem["data_ida"]),
-                    self._format_date_to_db(viagem["data_volta"]),
-                    viagem_id,
-                ),
-            )
-
-        self._sync_items(cursor, "gasto", viagem_id, viagem.get("gastos", []))
-        self._sync_items(cursor, "atividade", viagem_id, viagem.get("atividades", []))
-        self._sync_items(cursor, "reserva", viagem_id, viagem.get("reservas", []))
-        self._sync_planning(cursor, viagem_id, viagem.get("planejamento", []))
-        self._sync_people(cursor, viagem_id, viagem.get("pessoas", []))
-        self._sync_expense_payments(cursor, viagem_id, viagem.get("gastos", []))
-        self._sync_attachments(cursor, viagem_id, viagem.get("anexos", []))
-
-        cursor.close()
-        viagem["id"] = viagem_id
-        self._invalidate_cache(viagem_id)
+        changed = created
+        header_changed = created
+        results = None
+        refresh = False
+        statements = []
+        try:
+            if created:
+                results = self._execute_batch([(
+                    "INSERT INTO viagem (destino, bandeira, data_ida, data_volta) VALUES (%s, %s, %s, %s)",
+                    header,
+                )], transaction=True)
+                viagem_id = viagem["id"] = results[0][2]
+            statements, inserts, header_changed = self._plan_trip_changes(viagem, baseline, header, created)
+            if statements:
+                changed = True
+                # Relê a viagem no mesmo lote (depois das gravações, antes do COMMIT): o cache já
+                # sai atualizado e a próxima página não precisa ir ao banco. Em transação externa
+                # (restauração de backup) isso é dispensado.
+                refresh = self._multi_statements and not getattr(self._local, "external_transaction", False)
+                batch = statements + (self._trip_queries(viagem_id) if refresh else [])
+                results = self._execute_batch(batch, dictionary=refresh, transaction=True)
+                for position, item in inserts:
+                    new_id = results[position][2]
+                    if not new_id:
+                        raise RuntimeError("O banco não informou o id do registro criado.")
+                    item["id"] = new_id
+        finally:
+            if changed:
+                self._invalidate_cache(viagem_id, summary=header_changed)
+        fresh = self._publish_trip(viagem_id, self._build_trip(viagem_id, results[len(statements):])) if refresh else None
+        if fresh is not None:
+            # Quem gravou passa a ter como base exatamente o que acabou de ir para o banco.
+            viagem["_rev"] = fresh["_rev"]
+        elif changed:
+            viagem.pop("_rev", None)
         self._ensure_daily_backup()
 
-    def _sync_people(self, cursor, viagem_id, people):
-        cursor.execute("SELECT id FROM participante WHERE viagem_id = %s", (viagem_id,))
-        existing_ids = {row[0] for row in cursor.fetchall()}
-        retained_ids = set()
-        for person in people:
-            person_id = person.get("id")
-            if person_id in existing_ids:
-                cursor.execute(
-                    "UPDATE participante SET nome = %s WHERE id = %s AND viagem_id = %s",
-                    (person["nome"], person_id, viagem_id),
-                )
-            else:
-                cursor.execute(
-                    "INSERT INTO participante (viagem_id, nome) VALUES (%s, %s)",
-                    (viagem_id, person["nome"]),
-                )
-                person_id = cursor.lastrowid
-                person["id"] = person_id
-            retained_ids.add(person_id)
+    def _baseline_for(self, viagem):
+        """Estado do banco que serviu de base para `viagem`.
 
-        deleted_ids = existing_ids - retained_ids
-        if deleted_ids:
-            placeholders = ", ".join(["%s"] * len(deleted_ids))
-            cursor.execute(
-                f"DELETE FROM participante WHERE viagem_id = %s AND id IN ({placeholders})",
-                (viagem_id, *deleted_ids),
-            )
+        Usa a cópia exata que foi entregue a quem leu a viagem (identificada por `_rev`),
+        o que evita desfazer, por engano, o que outra pessoa gravou no meio tempo. Se essa
+        cópia não existir mais, lê o estado atual (cache ou banco).
+        """
+        revision = viagem.get("_rev")
+        if revision is not None:
+            with self._cache_lock:
+                snapshot = self._snapshots.get(viagem["id"], {}).get(revision)
+            if snapshot is not None:
+                return snapshot
+        return self.get_viagem(viagem["id"])
 
-    def _sync_expense_payments(self, cursor, viagem_id, expenses):
-        cursor.execute("DELETE FROM pagamento_gasto WHERE viagem_id = %s", (viagem_id,))
-        cursor.execute("SELECT id FROM gasto WHERE viagem_id = %s", (viagem_id,))
-        expense_ids = {row[0] for row in cursor.fetchall()}
-        cursor.execute("SELECT id, nome FROM participante WHERE viagem_id = %s", (viagem_id,))
-        participants = cursor.fetchall()
-        ids_por_nome = {name.casefold(): person_id for person_id, name in participants}
-        participant_ids = {person_id for person_id, _ in participants}
-        for expense in expenses:
-            expense_id = expense.get("id")
-            if expense_id is None:
-                continue
-            if expense_id not in expense_ids:
-                raise ValueError("O gasto associado ao pagamento não pertence a esta viagem.")
-            for payment in expense.get("pagamentos", []):
-                participant_id = payment.get("participante_id")
-                participant_name = (payment.get("participante_nome") or "").strip()
-                if participant_id is None and participant_name:
-                    participant_id = ids_por_nome.get(participant_name.casefold())
-                    if participant_id is None:
-                        raise ValueError(f"O pagador {participant_name} não pertence a esta viagem.")
-                if participant_id is not None and participant_id not in participant_ids:
-                    raise ValueError("O pagador não pertence a esta viagem.")
-                cursor.execute(
-                    """
-                    INSERT INTO pagamento_gasto
-                        (viagem_id, gasto_id, participante_id, valor_brl, forma_pagamento)
-                    VALUES (%s, %s, %s, %s, %s)
-                    """,
-                    (
-                        viagem_id,
-                        expense_id,
-                        participant_id,
-                        float(payment["valor_brl"]),
-                        payment.get("forma_pagamento") or None,
-                    ),
-                )
-
-    def _sync_attachments(self, cursor, viagem_id, attachments):
-        cursor.execute("SELECT id FROM gasto WHERE viagem_id = %s", (viagem_id,))
-        expense_ids = {row[0] for row in cursor.fetchall()}
-        cursor.execute("SELECT id FROM atividade WHERE viagem_id = %s", (viagem_id,))
-        activity_ids = {row[0] for row in cursor.fetchall()}
-        cursor.execute("SELECT id FROM anexo WHERE viagem_id = %s", (viagem_id,))
-        existing_ids = {row[0] for row in cursor.fetchall()}
-        retained_ids = set()
-        columns = (
-            "gasto_id",
-            "atividade_id",
-            "nome_original",
-            "nome_armazenado",
-            "mime_type",
-            "tamanho_bytes",
-            "is_capa",
-        )
-        for attachment in attachments:
-            expense_id = attachment.get("gasto_id")
-            activity_id = attachment.get("atividade_id")
-            if expense_id is not None and activity_id is not None:
-                raise ValueError("Um anexo não pode pertencer a um gasto e a uma atividade ao mesmo tempo.")
-            if expense_id is not None and expense_id not in expense_ids:
-                raise ValueError("O gasto do anexo não pertence a esta viagem.")
-            if activity_id is not None and activity_id not in activity_ids:
-                raise ValueError("A atividade do anexo não pertence a esta viagem.")
-            values = tuple(attachment.get(column) for column in columns)
-            attachment_id = attachment.get("id")
-            if attachment_id in existing_ids:
-                assignments = ", ".join(f"{column} = %s" for column in columns)
-                cursor.execute(
-                    f"UPDATE anexo SET {assignments} WHERE id = %s AND viagem_id = %s",
-                    (*values, attachment_id, viagem_id),
-                )
-                retained_ids.add(attachment_id)
-            else:
-                column_sql = ", ".join(("viagem_id", *columns))
-                placeholders = ", ".join(["%s"] * (len(columns) + 1))
-                cursor.execute(
-                    f"INSERT INTO anexo ({column_sql}) VALUES ({placeholders})",
-                    (viagem_id, *values),
-                )
-                attachment_id = cursor.lastrowid
-                attachment["id"] = attachment_id
-                retained_ids.add(attachment_id)
-
-        deleted_ids = existing_ids - retained_ids
-        if deleted_ids:
-            placeholders = ", ".join(["%s"] * len(deleted_ids))
-            cursor.execute(
-                f"DELETE FROM anexo WHERE viagem_id = %s AND id IN ({placeholders})",
-                (viagem_id, *deleted_ids),
-            )
-
+    @_log_if_slow("restore_viagens")
     def restore_viagens(self, trips, create_backup=True):
         restored = deepcopy(trips)
         for trip in restored:
@@ -1112,18 +1348,23 @@ class StorageManager:
             self._ensure_daily_backup()
         previous_backup_state = self._backup_suspended
         self._backup_suspended = True
-        if self.mysql_enabled and self.conn:
-            original_autocommit = self.conn.autocommit
+        if self.mysql_enabled:
+            self.ensure_connection()
+            if self.conn is None:
+                self._backup_suspended = previous_backup_state
+                raise RuntimeError("Não foi possível estabelecer conexão com o banco de dados.")
+            # Todas as viagens entram numa única transação: ou são restauradas por inteiro ou nenhuma.
+            self._local.external_transaction = True
             try:
-                self.conn.autocommit = False
+                self.conn.start_transaction()
                 for trip in restored:
                     self.save_viagem(trip)
                 self.conn.commit()
             except Exception:
-                self.conn.rollback()
+                self._rollback_quietly()
                 raise
             finally:
-                self.conn.autocommit = original_autocommit
+                self._local.external_transaction = False
                 self._backup_suspended = previous_backup_state
         else:
             previous_data = self._read_json()
@@ -1141,123 +1382,7 @@ class StorageManager:
         self._invalidate_cache()
         return restored
 
-    def _sync_items(self, cursor, table, viagem_id, items):
-        if table == "gasto":
-            columns = (
-                "data_gasto",
-                "descricao",
-                "categoria",
-                "moeda",
-                "valor_original",
-                "cotacao",
-                "forma_pagamento",
-                "observacao",
-                "pago",
-            )
-            values_for = lambda item: (
-                self._format_date_to_db(item["data_gasto"]),
-                item["descricao"],
-                item["categoria"],
-                item["moeda"],
-                float(item["valor_original"]),
-                float(item["cotacao"]),
-                item.get("forma_pagamento"),
-                item.get("observacao") or None,
-                bool(item.get("pago", False)),
-            )
-        elif table == "atividade":
-            columns = ("nome", "data_atividade", "horario", "local", "custo_estimado", "observacao", "situacao")
-            values_for = lambda item: (
-                item.get("nome", "Sem nome"),
-                self._format_date_to_db(item.get("data", "Não informada")),
-                item.get("horario") or None,
-                item.get("local") or None,
-                float(item["custo_estimado"]) if item.get("custo_estimado") not in (None, "") else None,
-                item.get("observacao") or None,
-                item.get("situacao") or "planejada",
-            )
-        else:
-            columns = (
-                "tipo", "fornecedor", "codigo_confirmacao", "data_inicio", "horario_checkin",
-                "data_fim", "horario_checkout", "local", "prazo_cancelamento", "situacao", "observacao",
-            )
-            values_for = lambda item: (
-                item["tipo"],
-                item["fornecedor"],
-                item.get("codigo_confirmacao") or None,
-                self._format_date_to_db(item["data_inicio"]),
-                item.get("horario_checkin") or None,
-                self._format_date_to_db(item["data_fim"]),
-                item.get("horario_checkout") or None,
-                item.get("local") or None,
-                self._format_date_to_db(item["prazo_cancelamento"]) if item.get("prazo_cancelamento") else None,
-                item.get("situacao") or "pendente",
-                item.get("observacao") or None,
-            )
-
-        cursor.execute(f"SELECT id FROM {table} WHERE viagem_id = %s", (viagem_id,))
-        existing_ids = {row[0] for row in cursor.fetchall()}
-        retained_ids = set()
-        column_sql = ", ".join(columns)
-        placeholders = ", ".join(["%s"] * len(columns))
-
-        for item in items:
-            values = values_for(item)
-            item_id = item.get("id")
-            if item_id in existing_ids:
-                assignments = ", ".join(f"{column} = %s" for column in columns)
-                cursor.execute(
-                    f"UPDATE {table} SET {assignments} WHERE id = %s AND viagem_id = %s",
-                    (*values, item_id, viagem_id),
-                )
-                retained_ids.add(item_id)
-            else:
-                cursor.execute(
-                    f"INSERT INTO {table} (viagem_id, {column_sql}) VALUES (%s, {placeholders})",
-                    (viagem_id, *values),
-                )
-                item["id"] = cursor.lastrowid
-                retained_ids.add(item["id"])
-
-        deleted_ids = existing_ids - retained_ids
-        if deleted_ids:
-            placeholders = ", ".join(["%s"] * len(deleted_ids))
-            cursor.execute(
-                f"DELETE FROM {table} WHERE viagem_id = %s AND id IN ({placeholders})",
-                (viagem_id, *deleted_ids),
-            )
-
-    def _sync_planning(self, cursor, viagem_id, items):
-        cursor.execute(
-            "SELECT id, categoria FROM planejamento_categoria WHERE viagem_id = %s",
-            (viagem_id,),
-        )
-        existing = {row[1]: row[0] for row in cursor.fetchall()}
-        retained_categories = set()
-        for item in items:
-            category = item["categoria"]
-            amount = float(item.get("valor_previsto", 0.0))
-            finalized = bool(item.get("finalizada", False))
-            if category in existing:
-                cursor.execute(
-                    "UPDATE planejamento_categoria SET valor_previsto = %s, finalizada = %s WHERE id = %s",
-                    (amount, finalized, existing[category]),
-                )
-            else:
-                cursor.execute(
-                    "INSERT INTO planejamento_categoria (viagem_id, categoria, valor_previsto, finalizada) VALUES (%s, %s, %s, %s)",
-                    (viagem_id, category, amount, finalized),
-                )
-            retained_categories.add(category)
-
-        categories_to_delete = set(existing) - retained_categories
-        if categories_to_delete:
-            placeholders = ", ".join(["%s"] * len(categories_to_delete))
-            cursor.execute(
-                f"DELETE FROM planejamento_categoria WHERE viagem_id = %s AND categoria IN ({placeholders})",
-                (viagem_id, *categories_to_delete),
-            )
-
+    @_log_if_slow("delete_viagem")
     def delete_viagem(self, viagem_id):
         self._ensure_daily_backup()
         viagem = self.get_viagem(viagem_id)
@@ -1268,23 +1393,26 @@ class StorageManager:
             for attachment in viagem.get("anexos", [])
             if attachment.get("nome_armazenado")
         ]
-        if not self.mysql_enabled or not self.conn:
+        if not self.mysql_enabled:
             dados = self._read_json()
             viagens = [v for v in self._json_viagens() if v.get("id") != viagem_id]
             dados.pop("viagem", None)
             dados["viagens"] = viagens
             self._write_json(dados)
         else:
-            cursor = self.conn.cursor()
-            cursor.execute("DELETE FROM pagamento_gasto WHERE viagem_id = %s", (viagem_id,))
-            cursor.execute("DELETE FROM participante WHERE viagem_id = %s", (viagem_id,))
-            cursor.execute("DELETE FROM viagem WHERE id = %s", (viagem_id,))
-            self.conn.commit()
-            cursor.close()
+            # Filhos apagados de forma explícita, no mesmo lote: não dependem de ON DELETE CASCADE.
+            statements = [
+                (f"DELETE FROM {table} WHERE viagem_id = %s", (viagem_id,))
+                for table in (
+                    "anexo", "pagamento_gasto", "gasto", "atividade",
+                    "reserva", "planejamento_categoria", "participante",
+                )
+            ]
+            statements.append(("DELETE FROM viagem WHERE id = %s", (viagem_id,)))
+            self._execute_batch(statements, transaction=True)
         for stored_name in attachment_names:
             attachment_service.delete_attachment(stored_name)
-        self._invalidate_cache(viagem_id)
-        self._ensure_daily_backup()
+        self._invalidate_cache(viagem_id, forget=True)
         self._ensure_daily_backup()
 
     def close(self):
