@@ -6,6 +6,7 @@
   <div class="form-page-heading">{% if is_expense %}<a class="back-link" href="{{ url_for('dashboard', trip_id=trip.id) }}#gastos">← Voltar para {{ trip.destino }}</a>{% else %}<a class="back-link" href="{{ url_for('activities_list', trip_id=trip.id) }}">← Voltar ao roteiro</a>{% endif %}<span class="eyebrow">{{ "DESPESA DA VIAGEM" if is_expense else "ROTEIRO DA VIAGEM" }}</span><h1>{{ heading }}</h1><p>{{ trip.destino }} · {{ trip.data_ida }} a {{ trip.data_volta }}</p></div>
   <form class="edit-form" method="post" enctype="multipart/form-data">
     <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+    <input type="hidden" name="submission_token" value="{{ submission_token }}">
     {% if is_expense %}
       {% set selected_category = request.form.get('categoria', item.categoria if item else '') %}
       <div class="form-row"><label>Data<input type="date" name="data_gasto" required value="{{ request.form.get('data_gasto', item.data_gasto|input_date if item else '') }}"></label><label>Categoria<select name="categoria" data-expense-category aria-describedby="finalized-category-warning" required><option value="">Selecione</option>{% for category in trip.planejamento %}<option value="{{ category.categoria }}" data-icon="{{ category.categoria|category_icon }}" data-finalizada="{{ '1' if category.get('finalizada', false) else '0' }}" {% if selected_category == category.categoria %}selected{% endif %}>{{ category.categoria }}</option>{% endfor %}</select></label></div>

@@ -1,4 +1,18 @@
 (() => {
+  document.querySelectorAll("form.edit-form, form.category-add-form").forEach((form) => {
+    form.addEventListener("submit", () => {
+      if (form.dataset.submitLocked === "true") {
+        return;
+      }
+      form.dataset.submitLocked = "true";
+      form.querySelectorAll("button[type=\"submit\"]").forEach((button) => {
+        button.disabled = true;
+        button.dataset.originalLabel = button.textContent;
+        button.textContent = "Salvando...";
+      });
+    });
+  });
+
   document.querySelectorAll("[data-restore-progress]").forEach((form) => {
     form.addEventListener("submit", () => {
       if (form.dataset.restoreProgressLocked === "true") {

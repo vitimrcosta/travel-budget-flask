@@ -4,6 +4,7 @@
   <div class="form-page-heading"><a class="back-link" href="{{ url_for('dashboard', trip_id=trip.id) }}#resumo">← Voltar para {{ trip.destino }}</a><span class="eyebrow">ORÇAMENTO DA VIAGEM</span><h1>Planejamento por categoria</h1><p>Defina quanto pretende reservar para cada grupo de despesas.</p></div>
   <form class="edit-form planning-form" method="post">
     <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+    <input type="hidden" name="submission_token" value="{{ submission_token }}">
     {% for category in categories %}
       {% set existing_value = planning.get(category, {}).get('valor_previsto', 0) %}
       <label><span class="planning-name"><span class="planning-icon" aria-hidden="true">{{ category|category_icon }}</span>{{ category }}</span><div class="currency-field"><span aria-hidden="true">R$</span><input type="text" name="previsto_{{ loop.index0 }}" inputmode="decimal" data-money value="{{ request.form.get('previsto_' ~ loop.index0, existing_value|money_value) }}" placeholder="0,00"></div></label>
@@ -16,6 +17,7 @@
     <div class="section-title-row"><div><span class="eyebrow">CATEGORIAS DESTA VIAGEM</span><h2>Organize seus grupos de gastos</h2></div></div>
     <form class="category-add-form" data-keep-planning method="post" action="{{ url_for('add_planning_category', trip_id=trip.id) }}">
       <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+      <input type="hidden" name="submission_token" value="{{ submission_token }}">
       <label>Nova categoria<input type="text" name="categoria_nova" maxlength="100" required placeholder="Ex.: Passeios"></label>
       <button class="button button-primary" type="submit">Adicionar categoria <span aria-hidden="true">+</span></button>
     </form>

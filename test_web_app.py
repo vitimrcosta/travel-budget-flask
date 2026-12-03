@@ -576,6 +576,41 @@ class WebAppTests(unittest.TestCase):
         self.assertEqual(self.client.post("/logout").status_code, 302)
         self.assertEqual(self.client.get("/").status_code, 302)
 
+    def test_envio_duplicado_de_gasto_e_bloqueado_pelo_token(self):
+        trip = {
+            "destino": "Lisboa",
+            "data_ida": "03/12/2026",
+            "data_volta": "10/12/2026",
+            "planejamento": [{"categoria": "Outros", "valor_previsto": 0}],
+            "gastos": [],
+            "atividades": [],
+        }
+        db_service.storage_manager.save_viagem(trip)
+        trip_id = trip["id"]
+        form = self.client.get(f"/trips/{trip_id}/expenses/new").get_data(as_text=True)
+        token = re.search(r'name="submission_token" value="([a-f0-9]{32})"', form).group(1)
+        data = {
+            "submission_token": token,
+            "data_gasto": "2026-12-03",
+            "categoria": "Outros",
+            "descricao": "teste",
+            "moeda": "BRL",
+            "valor_original": "44",
+            "cotacao": "1",
+            "forma_pagamento": "Dinheiro",
+            "pago": "1",
+            "observacao": "",
+        }
+
+        first = self.client.post(f"/trips/{trip_id}/expenses/new", data=data)
+        second = self.client.post(f"/trips/{trip_id}/expenses/new", data=data)
+        self.assertIn(first.status_code, (302, 303))
+        self.assertIn(second.status_code, (302, 303))
+
+        saved = db_service.storage_manager.get_viagem(trip_id)
+        self.assertEqual(len(saved["gastos"]), 1)
+        self.assertEqual(saved["gastos"][0]["descricao"], "teste")
+
     def test_interface_informa_que_backup_diario_foi_desativado_no_deploy(self):
         with patch.dict("os.environ", {"DISABLE_DAILY_BACKUPS": "true"}):
             response = self.client.get("/backups/restore")

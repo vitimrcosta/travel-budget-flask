@@ -71,6 +71,25 @@ CSRFProtect(app)
 attachment_service.ensure_storage_configuration()
 
 
+def issue_submission_token():
+    token = secrets.token_hex(16)
+    pending = session.setdefault("pending_submission_tokens", [])
+    pending.append(token)
+    session["pending_submission_tokens"] = pending[-20:]
+    return token
+
+
+def submission_is_pending(token):
+    return bool(token) and token in session.setdefault("pending_submission_tokens", [])
+
+
+def complete_submission(token):
+    pending = session.setdefault("pending_submission_tokens", [])
+    if token in pending:
+        pending.remove(token)
+        session["pending_submission_tokens"] = pending
+
+
 def safe_next_url(value):
     if not value or "\\" in value:
         return None
@@ -1196,8 +1215,12 @@ def edit_planning(trip_id):
     select_trip(trip_id)
     existing = {item["categoria"]: item for item in trip.get("planejamento", [])}
     categories = [item["categoria"] for item in trip.get("planejamento", [])]
+    submission_token = issue_submission_token() if request.method == "GET" else request.form.get("submission_token", "")
 
     if request.method == "POST":
+        if submission_token and not submission_is_pending(submission_token):
+            flash("Este formulário já foi processado.", "success")
+            return redirect(url_for("edit_planning", trip_id=trip_id))
         planning = []
         errors = []
         for index, category in enumerate(categories):
@@ -1211,14 +1234,15 @@ def edit_planning(trip_id):
         if errors:
             for error in errors:
                 flash(error, "error")
-            return render_template("planning_form.html", trip=trip, planning=existing, categories=categories)
+            return render_template("planning_form.html", trip=trip, planning=existing, categories=categories, submission_token=submission_token)
 
         trip["planejamento"] = planning
         storage_manager.save_viagem(trip)
+        complete_submission(submission_token)
         flash("Planejamento por categoria salvo.", "success")
         return redirect(url_for("dashboard", trip_id=trip_id) + "#resumo")
 
-    return render_template("planning_form.html", trip=trip, planning=existing, categories=categories)
+    return render_template("planning_form.html", trip=trip, planning=existing, categories=categories, submission_token=submission_token)
 
 
 def apply_posted_planning_amounts(planning):
@@ -1234,6 +1258,10 @@ def apply_posted_planning_amounts(planning):
 @app.post("/trips/<int:trip_id>/planning/categories")
 def add_planning_category(trip_id):
     trip = get_trip_or_404(trip_id)
+    submission_token = request.form.get("submission_token", "")
+    if submission_token and not submission_is_pending(submission_token):
+        flash("Este formulário já foi processado.", "success")
+        return redirect(url_for("edit_planning", trip_id=trip_id))
     category = request.form.get("categoria_nova", "").strip()
     existing = trip.setdefault("planejamento", [])
     apply_posted_planning_amounts(existing)
@@ -1248,6 +1276,7 @@ def add_planning_category(trip_id):
         existing.append({"categoria": category, "valor_previsto": 0.0})
         flash("Categoria adicionada.", "success")
     storage_manager.save_viagem(trip)
+    complete_submission(submission_token)
     return redirect(url_for("edit_planning", trip_id=trip_id))
 
 
@@ -1476,8 +1505,12 @@ def expense_form(trip_id, item_id=None):
     item = next((expense for expense in trip.get("gastos", []) if expense.get("id") == item_id), None)
     if item_id is not None and item is None:
         abort(404)
+    submission_token = issue_submission_token() if request.method == "GET" else request.form.get("submission_token", "")
 
     if request.method == "POST":
+        if submission_token and not submission_is_pending(submission_token):
+            flash("Este formulário já foi processado.", "success")
+            return redirect(url_for("dashboard", trip_id=trip_id) + "#gastos")
         description = request.form.get("descricao", "").strip()
         category = request.form.get("categoria", "").strip()
         expense_date, date_error = parse_form_date(request.form.get("data_gasto"), "a data do gasto")
@@ -1538,6 +1571,7 @@ def expense_form(trip_id, item_id=None):
                 payment_rows=payment_rows_for_expense(item, request.form),
                 payment_methods=PAYMENT_METHODS,
                 attachments=attachments_for_record(trip, expense_id=item.get("id") if item else None),
+                submission_token=submission_token,
             )
 
         if payments:
@@ -1567,6 +1601,7 @@ def expense_form(trip_id, item_id=None):
                 save_trip_attachments(trip, uploads, expense_id=saved_expense["id"])
             except Exception as error:
                 flash(report_attachment_error(error), "error")
+        complete_submission(submission_token)
         flash("Gasto salvo.", "success")
         return redirect(url_for("dashboard", trip_id=trip_id) + "#gastos")
 
@@ -1578,6 +1613,7 @@ def expense_form(trip_id, item_id=None):
         payment_rows=payment_rows_for_expense(item),
         payment_methods=PAYMENT_METHODS,
         attachments=attachments_for_record(trip, expense_id=item.get("id") if item else None),
+        submission_token=submission_token,
     )
 
 
