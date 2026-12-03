@@ -93,7 +93,7 @@ def require_shared_login():
 
 @app.before_request
 def keep_database_alive():
-    if request.endpoint not in {"static", "healthz", "pwa_manifest", "service_worker", "offline_page"}:
+    if request.endpoint not in {"static", "healthz", "pwa_manifest", "offline_page"}:
         storage_manager.ensure_connection()
 
 
@@ -258,6 +258,7 @@ def format_payment_people(payments):
 @app.context_processor
 def add_template_context():
     daily_backups_disabled = os.getenv("DISABLE_DAILY_BACKUPS", "").strip().lower() in {"1", "true", "yes"}
+    storage_manager.ensure_connection()
     return {
         "trips": [] if request.endpoint in {"login", "offline_page"} else storage_manager.list_viagem_resumos(),
         "selected_trip_id": session.get("selected_trip_id"),

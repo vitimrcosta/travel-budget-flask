@@ -168,6 +168,26 @@ class BackupServiceTests(unittest.TestCase):
         self.assertNotIn("JOIN", executed_sql)
         self.assertNotIn("pagamento_gasto", executed_sql)
 
+    def test_conexao_mysql_inativa_e_recriada_na_mesma_thread(self):
+        manager = db_service.StorageManager.__new__(db_service.StorageManager)
+        manager._local = db_service.threading.local()
+        manager.mysql_enabled = True
+        stale = Mock()
+        stale.is_connected.return_value = False
+        stale.ping.side_effect = Exception("inativa")
+        stale.close = Mock()
+        manager.conn = stale
+        manager.mysql_error = None
+
+        with patch("mysql.connector.connect") as connect:
+            fresh = Mock()
+            fresh.is_connected.return_value = True
+            connect.return_value = fresh
+            manager.ensure_connection()
+
+        stale.close.assert_called_once()
+        self.assertIs(manager.conn, fresh)
+
     def test_leitura_cloudinary_e_validada_e_limitada(self):
         with patch.dict("os.environ", {"CLOUDINARY_CLOUD_NAME": "test-cloud"}):
             response = Mock()

@@ -13,9 +13,6 @@ DB_CONFIG = {
     "database": os.getenv("DB_NAME", "controle_viagem"),
     "autocommit": True,
     "charset": "utf8mb4",
-    "pool_name": "controle_viagem_pool",
-    "pool_size": 4,
-    "pool_reset_session": True,
     "connection_timeout": 10,
 }
 

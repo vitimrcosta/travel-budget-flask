@@ -91,12 +91,17 @@ class StorageManager:
         last_ping = getattr(self._local, "last_ping", 0)
         now = time.monotonic()
         if conn is not None and now - last_ping < 30:
-            return
+            try:
+                if conn.is_connected():
+                    return
+            except AttributeError:
+                pass
         try:
             if conn is not None:
                 conn.ping(reconnect=True, attempts=2, delay=1)
-                self._local.last_ping = now
-                return
+                if conn.is_connected():
+                    self._local.last_ping = now
+                    return
         except Exception:
             try:
                 conn.close()
@@ -545,16 +550,25 @@ class StorageManager:
             if self._summary_cache is not None and self._summary_cache_expires > now:
                 return deepcopy(self._summary_cache)
 
-        cursor = self.conn.cursor(dictionary=True)
-        cursor.execute(
-            """
-            SELECT id, destino, bandeira, data_ida, data_volta
-            FROM viagem
-            ORDER BY data_ida DESC, id DESC
-            """
-        )
-        rows = cursor.fetchall()
-        cursor.close()
+        import mysql.connector
+        for attempt in range(2):
+            try:
+                cursor = self.conn.cursor(dictionary=True)
+                cursor.execute(
+                    """
+                    SELECT id, destino, bandeira, data_ida, data_volta
+                    FROM viagem
+                    ORDER BY data_ida DESC, id DESC
+                    """
+                )
+                rows = cursor.fetchall()
+                cursor.close()
+                break
+            except mysql.connector.Error:
+                if attempt == 0:
+                    self.ensure_connection()
+                    continue
+                raise
         result = [
             {
                 "id": row["id"],
@@ -576,6 +590,10 @@ class StorageManager:
             if viagem_id is not None:
                 return next((v for v in viagens if v.get("id") == viagem_id), None)
             return viagens[-1] if viagens else None
+
+        self.ensure_connection()
+        if not self.conn:
+            return None
 
         if viagem_id is not None:
             cached = self._get_cached_trip(viagem_id)
@@ -760,6 +778,10 @@ class StorageManager:
             self._ensure_daily_backup()
             self._invalidate_cache(viagem.get("id"))
             return
+
+        self.ensure_connection()
+        if not self.conn:
+            raise RuntimeError("Não foi possível estabelecer conexão com o banco de dados.")
 
         self._ensure_daily_backup()
         cursor = self.conn.cursor()
